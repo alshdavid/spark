@@ -1,0 +1,46 @@
+import { PreactRouter } from "@alshdavid/rx";
+import { RecipeNewPage, RecipePage } from "./pages/recipe-form.page.tsx";
+import { RecipeRunPage } from "./pages/recipe-run.page.tsx";
+import { RecipesPage } from "./pages/recipes.page.tsx";
+import { DashboardPage } from "./pages/dashboard.page.tsx";
+import { NewTaskPage } from "./pages/new-task.page.tsx";
+import { RunPage } from "./pages/run.page.tsx";
+import { SettingsPage } from "./pages/settings.page.tsx";
+import { SkillNewPage, SkillPage } from "./pages/skill-form.page.tsx";
+import { SkillsPage } from "./pages/skills.page.tsx";
+import { SystemPromptPage } from "./pages/system-prompt.page.tsx";
+import {
+  SystemPromptEditPage,
+  SystemPromptNewPage,
+} from "./pages/system-prompt-form.page.tsx";
+import { SystemPromptsPage } from "./pages/system-prompts.page.tsx";
+import { WorkflowNewPage, WorkflowPage } from "./pages/workflow-form.page.tsx";
+import { WorkflowRunPage } from "./pages/workflow-run.page.tsx";
+import { WorkflowsPage } from "./pages/workflows.page.tsx";
+const router = new PreactRouter({
+  root: document.getElementById("root"),
+});
+
+router.path("/", ({ mount }) => mount(DashboardPage));
+router.path("/new", ({ mount }) => mount(NewTaskPage));
+router.path("/prompt/:id", ({ mount }) => mount(RunPage));
+router.path("/skills", ({ mount }) => mount(SkillsPage));
+router.path("/skills/new", ({ mount }) => mount(SkillNewPage));
+router.path("/skills/:id", ({ mount }) => mount(SkillPage));
+router.path("/system-prompts", ({ mount }) => mount(SystemPromptsPage));
+router.path("/system-prompts/new", ({ mount }) => mount(SystemPromptNewPage));
+router.path("/system-prompts/:id", ({ mount }) => mount(SystemPromptPage));
+router.path("/system-prompts/:id/edit", ({ mount }) =>
+  mount(SystemPromptEditPage),
+);
+router.path("/recipes", ({ mount }) => mount(RecipesPage));
+router.path("/recipes/new", ({ mount }) => mount(RecipeNewPage));
+router.path("/recipes/:id", ({ mount }) => mount(RecipePage));
+router.path("/recipes/:id/run", ({ mount }) => mount(RecipeRunPage));
+router.path("/workflows", ({ mount }) => mount(WorkflowsPage));
+router.path("/workflows/new", ({ mount }) => mount(WorkflowNewPage));
+router.path("/workflows/:id", ({ mount }) => mount(WorkflowPage));
+router.path("/workflow-runs/:id", ({ mount }) => mount(WorkflowRunPage));
+router.path("/settings", ({ mount }) => mount(SettingsPage));
+
+router.bootstrap();

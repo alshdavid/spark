@@ -1,0 +1,79 @@
+.task-list-empty {
+  margin: 0;
+  padding: 24px 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.task-list {
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+}
+
+.task-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 6px;
+  color: inherit;
+  text-decoration: none;
+
+  &:hover {
+    background: var(--hover);
+  }
+}
+
+.task-dot {
+  flex: none;
+  align-self: center;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dot);
+
+  &.todo,
+  &.aborted {
+    --dot: var(--muted);
+  }
+
+  &.running {
+    --dot: var(--status-in-progress);
+  }
+
+  &.completed {
+    --dot: var(--status-completed);
+  }
+
+  &.failed {
+    --dot: var(--status-failed);
+  }
+}
+
+.task-time {
+  flex: none;
+  min-width: 96px;
+  margin-right: 4px;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.task-duration {
+  flex: none;
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}

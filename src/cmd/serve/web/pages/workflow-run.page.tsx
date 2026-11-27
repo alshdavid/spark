@@ -1,0 +1,162 @@
+import { Fragment, h } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { useRouteParams } from "@alshdavid/rx";
+import {
+  cancelWorkflowRun,
+  getWorkflow,
+  getWorkflowRun,
+  NotFoundError,
+} from "../api.ts";
+import type { WorkflowRun, WorkflowRunLog as LogLine } from "../api.ts";
+import { AppLayout, PageHeader } from "../components/app-layout.tsx";
+import { WorkflowIcon } from "../components/icons.tsx";
+import { StatusBadge } from "../components/status-badge.tsx";
+import { WorkflowGraph } from "../components/workflow-graph.tsx";
+import type { WorkflowGraphContent } from "../components/workflow-graph.tsx";
+import { WorkflowRunLog } from "../components/workflow-run-log.tsx";
+
+export function WorkflowRunPage() {
+  const { id } = useRouteParams();
+  return (
+    <AppLayout>
+      <WorkflowRunView key={id} id={id} />
+    </AppLayout>
+  );
+}
+
+/** A workflow run's graph as it ran, its running nodes outlined, and its log. */
+function WorkflowRunView({ id }: { id: string }) {
+  const [graph, setGraph] = useState<WorkflowGraphContent>();
+  const [name, setName] = useState<string>();
+  const [run, setRun] = useState<{
+    status: WorkflowRun["status"];
+    logs: LogLine[];
+  }>();
+  const [active, setActive] = useState<ReadonlySet<number>>();
+  const [error, setError] = useState<string>();
+  const [graphMissing, setGraphMissing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState<string>();
+  const [, setLoaded] = useState(false);
+  const titles = useRef<(id: number) => string | undefined>(undefined);
+
+  // Polls the run for its new log lines and running nodes until it finishes.
+  useEffect(() => {
+    let lastSeq = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    let first = true;
+    const poll = async () => {
+      let polled: WorkflowRun;
+      try {
+        polled = await getWorkflowRun(id, lastSeq);
+      } catch (e) {
+        if (!stopped) {
+          setError((e as Error).message);
+          setActive(undefined);
+        }
+        return;
+      }
+      if (stopped) return;
+      lastSeq = polled.logs.at(-1)?.seq ?? lastSeq;
+      setRun((previous) => ({
+        status: polled.status,
+        logs: [...(previous?.logs ?? []), ...polled.logs],
+      }));
+      setActive(
+        polled.status === "running" ? new Set(polled.running_nodes) : undefined,
+      );
+      if (first) {
+        first = false;
+        if (polled.workflow_name !== null) setName(polled.workflow_name);
+        if (polled.nodes !== null && polled.links !== null) {
+          setGraph({ nodes: polled.nodes, links: polled.links });
+        } else {
+          try {
+            const workflow = await getWorkflow(polled.workflow_id);
+            if (stopped) return;
+            setGraph({ nodes: workflow.nodes, links: workflow.links });
+            if (polled.workflow_name === null) setName(workflow.name);
+          } catch (e) {
+            if (stopped) return;
+            if (e instanceof NotFoundError) {
+              setGraphMissing(true);
+            } else {
+              setError((e as Error).message);
+            }
+          }
+        }
+      }
+      if (polled.status === "running") {
+        timer = setTimeout(poll, 1000);
+      }
+    };
+    poll();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [id]);
+
+  async function cancel() {
+    setCancelling(true);
+    setCancelError(undefined);
+    try {
+      await cancelWorkflowRun(id);
+    } catch (e) {
+      setCancelError((e as Error).message);
+    } finally {
+      setCancelling(false);
+    }
+  }
+
+  const status = run?.status;
+
+  return (
+    <>
+      <PageHeader icon={<WorkflowIcon />} title={name ?? "Workflow run"}>
+        <div class="page-header-actions">
+          {status && (
+            <StatusBadge status={status === "cancelled" ? "aborted" : status} />
+          )}
+          {status === "running" && (
+            <button
+              class="button danger"
+              type="button"
+              disabled={cancelling}
+              onClick={cancel}
+            >
+              {cancelling ? "Cancelling…" : "Cancel"}
+            </button>
+          )}
+        </div>
+      </PageHeader>
+      <div class="workflow-editor">
+        <div class="workflow-main">
+          {error && <p class="banner error">{error}</p>}
+          {cancelError && <p class="banner error">{cancelError}</p>}
+          {graph ? (
+            <WorkflowGraph
+              initial={graph}
+              active={active}
+              titles={titles}
+              readOnly
+              onLoad={() => setLoaded(true)}
+            />
+          ) : graphMissing ? (
+            <p>The workflow of this run was deleted.</p>
+          ) : (
+            <div class="workflow-graph" />
+          )}
+          {run && (
+            <WorkflowRunLog
+              status={run.status}
+              logs={run.logs}
+              titles={titles}
+            />
+          )}
+        </div>
+      </div>
+    </>
+  );
+}

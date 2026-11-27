@@ -1,0 +1,745 @@
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use sqlx::SqlitePool;
+
+use super::LogLevel;
+use super::NewPromptRun;
+use super::PromptRunSummary;
+use super::Recipe;
+use super::RecipeSkill;
+use super::RecipeSystemPrompt;
+use super::WorkflowRun;
+use super::WorkflowRunGraph;
+use super::WorkflowRunLog;
+use super::WorkflowRunStatus;
+use super::append_workflow_run_log;
+use super::clear_workflow_storage;
+use super::delete_prompt_run;
+use super::delete_recipe;
+use super::delete_workflow_data;
+use super::fail_interrupted_workflow_runs;
+use super::finish_workflow_run;
+use super::get_or_create_webhook_token;
+use super::get_prompt_run_events;
+use super::get_recipe;
+use super::get_workflow_id_by_webhook_token;
+use super::get_workflow_run;
+use super::get_workflow_storage_item;
+use super::insert_prompt_run;
+use super::insert_recipe;
+use super::insert_workflow_run;
+use super::list_prompt_runs;
+use super::list_recipes;
+use super::list_workflow_runs;
+use super::migrate_all;
+use super::open;
+use super::remove_workflow_storage_item;
+use super::set_workflow_storage_item;
+use super::update_recipe;
+use crate::platform::harness_event::HarnessEvent;
+use crate::platform::harness_event::RecordedEvent;
+use crate::platform::harness_event::RunStatus;
+use crate::platform::workflow_files::Workflow;
+use crate::platform::workflow_files::WorkflowLink;
+
+const EVENTS: &[RecordedEvent] = &[
+  RecordedEvent {
+    at: Some(1),
+    event: HarnessEvent::RunStart,
+  },
+  RecordedEvent {
+    at: Some(2),
+    event: HarnessEvent::RunEnd {
+      status: RunStatus::Completed,
+    },
+  },
+];
+
+struct TempDb {
+  pool: SqlitePool,
+  path: PathBuf,
+}
+
+impl TempDb {
+  async fn open() -> Self {
+    let db = Self::unmigrated().await;
+    migrate_all(&db.pool).await.unwrap();
+    migrate_all(&db.pool).await.unwrap();
+    db
+  }
+
+  async fn unmigrated() -> Self {
+    let path = std::env::temp_dir().join(format!("spark-test-{}.db", uuid::Uuid::new_v4()));
+    let pool = open(&path).await.unwrap();
+    Self { pool, path }
+  }
+
+  async fn remove(self) {
+    self.pool.close().await;
+    std::fs::remove_file(&self.path).unwrap();
+  }
+}
+
+fn run(
+  id: &str,
+  status: RunStatus,
+  started_at: i64,
+) -> NewPromptRun<'_> {
+  NewPromptRun {
+    id,
+    title: Some("greeting"),
+    harness: "claude",
+    model: None,
+    thinking_level: Some("high"),
+    system_prompt: Some("be brief"),
+    system_prompt_try_replace: true,
+    prompt: "hi",
+    metadata: None,
+    concurrency_key: None,
+    status,
+    started_at,
+    finished_at: started_at + 10,
+    events: EVENTS,
+  }
+}
+
+fn summary(
+  id: &str,
+  model: Option<&str>,
+  status: RunStatus,
+  started_at: i64,
+) -> PromptRunSummary {
+  PromptRunSummary {
+    id: id.to_owned(),
+    title: Some("greeting".to_owned()),
+    harness: "claude".to_owned(),
+    model: model.map(str::to_owned),
+    thinking_level: Some("high".to_owned()),
+    system_prompt: Some("be brief".to_owned()),
+    system_prompt_try_replace: true,
+    prompt: "hi".to_owned(),
+    metadata: None,
+    concurrency_key: None,
+    status,
+    started_at,
+    finished_at: started_at + 10,
+  }
+}
+
+#[tokio::test]
+async fn lists_saved_runs_most_recently_started_first() {
+  let db = TempDb::open().await;
+  insert_prompt_run(&db.pool, &run("a", RunStatus::Completed, 1))
+    .await
+    .unwrap();
+  insert_prompt_run(&db.pool, &run("c", RunStatus::Failed, 3))
+    .await
+    .unwrap();
+  insert_prompt_run(
+    &db.pool,
+    &NewPromptRun {
+      model: Some("sonnet"),
+      ..run("b", RunStatus::Aborted, 2)
+    },
+  )
+  .await
+  .unwrap();
+
+  assert_eq!(
+    list_prompt_runs(&db.pool).await.unwrap(),
+    [
+      summary("c", None, RunStatus::Failed, 3),
+      summary("b", Some("sonnet"), RunStatus::Aborted, 2),
+      summary("a", None, RunStatus::Completed, 1),
+    ]
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn lists_a_saved_run_with_its_metadata_and_concurrency_key() {
+  let db = TempDb::open().await;
+  let metadata = HashMap::from([("source".to_owned(), "cron".to_owned())]);
+  insert_prompt_run(
+    &db.pool,
+    &NewPromptRun {
+      metadata: Some(&metadata),
+      concurrency_key: Some("thread-1"),
+      ..run("a", RunStatus::Completed, 1)
+    },
+  )
+  .await
+  .unwrap();
+
+  assert_eq!(
+    list_prompt_runs(&db.pool).await.unwrap(),
+    [PromptRunSummary {
+      metadata: Some(metadata),
+      concurrency_key: Some("thread-1".to_owned()),
+      ..summary("a", None, RunStatus::Completed, 1)
+    }]
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn saving_a_run_twice_fails() {
+  let db = TempDb::open().await;
+  insert_prompt_run(&db.pool, &run("a", RunStatus::Completed, 1))
+    .await
+    .unwrap();
+
+  assert!(
+    insert_prompt_run(&db.pool, &run("a", RunStatus::Completed, 1))
+      .await
+      .is_err()
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn deleting_a_run_removes_it_once() {
+  let db = TempDb::open().await;
+  insert_prompt_run(&db.pool, &run("a", RunStatus::Completed, 1))
+    .await
+    .unwrap();
+
+  assert!(delete_prompt_run(&db.pool, "a").await.unwrap());
+  assert!(!delete_prompt_run(&db.pool, "a").await.unwrap());
+  assert_eq!(list_prompt_runs(&db.pool).await.unwrap(), []);
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn returns_the_events_of_a_saved_run() {
+  let db = TempDb::open().await;
+  insert_prompt_run(&db.pool, &run("a", RunStatus::Completed, 1))
+    .await
+    .unwrap();
+
+  assert_eq!(
+    get_prompt_run_events(&db.pool, "a").await.unwrap().unwrap(),
+    EVENTS
+  );
+  assert!(
+    get_prompt_run_events(&db.pool, "missing")
+      .await
+      .unwrap()
+      .is_none()
+  );
+  db.remove().await;
+}
+
+fn files(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+  entries
+    .iter()
+    .map(|(path, content)| ((*path).to_owned(), (*content).to_owned()))
+    .collect()
+}
+
+fn recipe(
+  id: &str,
+  name: &str,
+) -> Recipe {
+  Recipe {
+    id: id.to_owned(),
+    name: name.to_owned(),
+    prompt: "triage the issues".to_owned(),
+    harness: "claude".to_owned(),
+    model: Some("opus".to_owned()),
+    thinking_level: Some("high".to_owned()),
+    system_prompt: Some(RecipeSystemPrompt::Saved {
+      id: "prompt-1".to_owned(),
+    }),
+    system_prompt_try_replace: true,
+    skills: vec![
+      RecipeSkill::Saved {
+        id: "skill-1".to_owned(),
+      },
+      RecipeSkill::Inline {
+        name: "lint".to_owned(),
+        files: files(&[("SKILL.md", "lint it")]),
+      },
+    ],
+  }
+}
+
+#[tokio::test]
+async fn lists_saved_recipes_by_name_with_their_references() {
+  let db = TempDb::open().await;
+  insert_recipe(&db.pool, &recipe("a", "triage"))
+    .await
+    .unwrap();
+  insert_recipe(&db.pool, &recipe("b", "release"))
+    .await
+    .unwrap();
+
+  assert_eq!(
+    list_recipes(&db.pool).await.unwrap(),
+    [recipe("b", "release"), recipe("a", "triage")]
+  );
+  assert_eq!(
+    get_recipe(&db.pool, "a").await.unwrap(),
+    Some(recipe("a", "triage"))
+  );
+  assert_eq!(get_recipe(&db.pool, "missing").await.unwrap(), None);
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn saving_a_recipe_twice_fails() {
+  let db = TempDb::open().await;
+  insert_recipe(&db.pool, &recipe("a", "triage"))
+    .await
+    .unwrap();
+
+  assert!(
+    insert_recipe(&db.pool, &recipe("a", "triage"))
+      .await
+      .is_err()
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn updating_a_recipe_replaces_every_field() {
+  let db = TempDb::open().await;
+  insert_recipe(&db.pool, &recipe("a", "triage"))
+    .await
+    .unwrap();
+  let updated = Recipe {
+    id: "a".to_owned(),
+    name: "summary".to_owned(),
+    prompt: "summarise".to_owned(),
+    harness: "pi".to_owned(),
+    model: None,
+    thinking_level: None,
+    system_prompt: Some(RecipeSystemPrompt::Inline {
+      content: "be brief".to_owned(),
+    }),
+    system_prompt_try_replace: false,
+    skills: vec![],
+  };
+
+  assert!(update_recipe(&db.pool, &updated).await.unwrap());
+  assert_eq!(get_recipe(&db.pool, "a").await.unwrap(), Some(updated));
+  assert!(
+    !update_recipe(&db.pool, &recipe("missing", "x"))
+      .await
+      .unwrap()
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn deleting_a_recipe_removes_it_once() {
+  let db = TempDb::open().await;
+  insert_recipe(&db.pool, &recipe("a", "triage"))
+    .await
+    .unwrap();
+
+  assert!(delete_recipe(&db.pool, "a").await.unwrap());
+  assert!(!delete_recipe(&db.pool, "a").await.unwrap());
+  assert_eq!(list_recipes(&db.pool).await.unwrap(), []);
+  db.remove().await;
+}
+
+/// A webhook trigger linked to a Agent Harness node, and a node of a type nothing runs yet, decoded
+/// from the format clients send.
+fn workflow(
+  id: &str,
+  name: &str,
+) -> Workflow {
+  Workflow {
+    id: id.to_owned(),
+    name: name.to_owned(),
+    nodes: serde_json::from_value(serde_json::json!([
+      { "type": "trigger_webhook", "id": 1, "position": [40.0, 120.5] },
+      {
+        "type": "agent_harness",
+        "id": 2,
+        "position": [480.0, 100.0],
+        "size": [320.0, 180.5],
+        "fields": { "title": "Example", "harness": "pi", "model": null }
+      },
+      { "type": "not_yet_runnable", "id": 3, "position": [0.0, 0.0], "fields": { "on": true } }
+    ]))
+    .unwrap(),
+    links: vec![WorkflowLink {
+      from_node: 1,
+      from_output: "on_event".to_owned(),
+      to_node: 2,
+      to_input: "prompt".to_owned(),
+    }],
+  }
+}
+
+#[tokio::test]
+async fn saving_a_workflow_gives_it_a_webhook_token() {
+  let db = TempDb::open().await;
+  let token = get_or_create_webhook_token(&db.pool, "a").await.unwrap();
+
+  assert_eq!(token.len(), 64);
+  assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+  assert_eq!(
+    get_or_create_webhook_token(&db.pool, "a").await.unwrap(),
+    token
+  );
+  assert_eq!(
+    get_workflow_id_by_webhook_token(&db.pool, &token)
+      .await
+      .unwrap(),
+    Some("a".to_owned())
+  );
+  assert_eq!(
+    get_workflow_id_by_webhook_token(&db.pool, "missing")
+      .await
+      .unwrap(),
+    None
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn workflows_get_different_webhook_tokens() {
+  let db = TempDb::open().await;
+
+  assert_ne!(
+    get_or_create_webhook_token(&db.pool, "a").await.unwrap(),
+    get_or_create_webhook_token(&db.pool, "b").await.unwrap()
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn a_webhook_token_is_created_for_a_workflow_not_in_the_database() {
+  let db = TempDb::open().await;
+  let token = get_or_create_webhook_token(&db.pool, "on-disk")
+    .await
+    .unwrap();
+
+  assert_eq!(
+    get_or_create_webhook_token(&db.pool, "on-disk")
+      .await
+      .unwrap(),
+    token
+  );
+  assert_eq!(
+    get_workflow_id_by_webhook_token(&db.pool, &token)
+      .await
+      .unwrap(),
+    Some("on-disk".to_owned())
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn deleting_a_workflow_removes_its_webhook_token() {
+  let db = TempDb::open().await;
+  let token = get_or_create_webhook_token(&db.pool, "a").await.unwrap();
+
+  delete_workflow_data(&db.pool, "a").await.unwrap();
+  assert_eq!(
+    get_workflow_id_by_webhook_token(&db.pool, &token)
+      .await
+      .unwrap(),
+    None
+  );
+  db.remove().await;
+}
+
+/// Each line of run `id`'s log after `after_seq` without its time, and the run's status and whether
+/// it finished.
+async fn run_log(
+  pool: &SqlitePool,
+  id: &str,
+  after_seq: i64,
+) -> (
+  WorkflowRunStatus,
+  bool,
+  Vec<(i64, Option<u64>, LogLevel, serde_json::Value)>,
+) {
+  let (run, _, logs) = get_workflow_run(pool, id, after_seq)
+    .await
+    .unwrap()
+    .unwrap();
+  let lines = logs
+    .into_iter()
+    .map(
+      |WorkflowRunLog {
+         seq,
+         node_id,
+         level,
+         value,
+         ..
+       }| (seq, node_id, level, value),
+    )
+    .collect();
+  (run.status, run.finished_at.is_some(), lines)
+}
+
+#[tokio::test]
+async fn reads_a_workflow_run_log_in_order_after_a_line() {
+  let db = TempDb::open().await;
+  insert_workflow_run(&db.pool, "run", &workflow("a", "triage"))
+    .await
+    .unwrap();
+  insert_workflow_run(&db.pool, "other", &workflow("a", "triage"))
+    .await
+    .unwrap();
+  let value = serde_json::json!({ "body": ["Hello", "World"] });
+  append_workflow_run_log(&db.pool, "run", Some(2), LogLevel::Info, &value)
+    .await
+    .unwrap();
+  append_workflow_run_log(&db.pool, "other", None, LogLevel::Info, &value)
+    .await
+    .unwrap();
+  append_workflow_run_log(&db.pool, "run", None, LogLevel::Error, &"failed".into())
+    .await
+    .unwrap();
+
+  assert_eq!(
+    run_log(&db.pool, "run", 0).await,
+    (
+      WorkflowRunStatus::Running,
+      false,
+      vec![
+        (1, Some(2), LogLevel::Info, value),
+        (2, None, LogLevel::Error, "failed".into()),
+      ]
+    )
+  );
+  assert_eq!(
+    run_log(&db.pool, "run", 1).await.2,
+    [(2, None, LogLevel::Error, "failed".into())]
+  );
+  assert_eq!(
+    get_workflow_run(&db.pool, "missing", 0).await.unwrap(),
+    None
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn finishing_a_workflow_run_sets_its_status() {
+  let db = TempDb::open().await;
+  insert_workflow_run(&db.pool, "run", &workflow("a", "triage"))
+    .await
+    .unwrap();
+  finish_workflow_run(&db.pool, "run", WorkflowRunStatus::Completed)
+    .await
+    .unwrap();
+
+  assert_eq!(
+    run_log(&db.pool, "run", 0).await,
+    (WorkflowRunStatus::Completed, true, Vec::new())
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn saves_the_graph_a_workflow_run_started_with() {
+  let db = TempDb::open().await;
+  let original = workflow("a", "triage");
+  insert_workflow_run(&db.pool, "run", &original)
+    .await
+    .unwrap();
+
+  let (run, graph, _) = get_workflow_run(&db.pool, "run", 0).await.unwrap().unwrap();
+  assert_eq!(run.workflow_name, Some("triage".to_owned()));
+  assert_eq!(
+    graph,
+    Some(WorkflowRunGraph {
+      nodes: original.nodes,
+      links: original.links,
+    })
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn lists_workflow_runs_most_recently_started_first() {
+  let db = TempDb::open().await;
+  for (id, started_at) in [("a", 1), ("c", 3), ("b", 2)] {
+    insert_workflow_run(&db.pool, id, &workflow("a", "triage"))
+      .await
+      .unwrap();
+    sqlx::query("UPDATE workflow_runs SET started_at = ? WHERE id = ?")
+      .bind(started_at)
+      .bind(id)
+      .execute(&db.pool)
+      .await
+      .unwrap();
+  }
+  finish_workflow_run(&db.pool, "b", WorkflowRunStatus::Failed)
+    .await
+    .unwrap();
+
+  let mut runs = list_workflow_runs(&db.pool).await.unwrap();
+  assert_eq!(
+    runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+    ["c", "b", "a"]
+  );
+  let finished = runs.remove(1);
+  assert_eq!(finished.status, WorkflowRunStatus::Failed);
+  assert_eq!(finished.workflow_id, "a");
+  assert_eq!(finished.workflow_name, Some("triage".to_owned()));
+  assert_eq!(finished.started_at, 2);
+  assert!(finished.finished_at.is_some());
+  assert_eq!(
+    runs,
+    [
+      WorkflowRun {
+        id: "c".to_owned(),
+        workflow_id: "a".to_owned(),
+        workflow_name: Some("triage".to_owned()),
+        status: WorkflowRunStatus::Running,
+        started_at: 3,
+        finished_at: None,
+      },
+      WorkflowRun {
+        id: "a".to_owned(),
+        workflow_id: "a".to_owned(),
+        workflow_name: Some("triage".to_owned()),
+        status: WorkflowRunStatus::Running,
+        started_at: 1,
+        finished_at: None,
+      },
+    ]
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn fails_workflow_runs_interrupted_by_a_restart() {
+  let db = TempDb::open().await;
+  insert_workflow_run(&db.pool, "interrupted", &workflow("a", "triage"))
+    .await
+    .unwrap();
+  insert_workflow_run(&db.pool, "finished", &workflow("a", "triage"))
+    .await
+    .unwrap();
+  append_workflow_run_log(
+    &db.pool,
+    "interrupted",
+    Some(2),
+    LogLevel::Info,
+    &"hi".into(),
+  )
+  .await
+  .unwrap();
+  finish_workflow_run(&db.pool, "finished", WorkflowRunStatus::Completed)
+    .await
+    .unwrap();
+
+  fail_interrupted_workflow_runs(&db.pool).await.unwrap();
+
+  assert_eq!(
+    run_log(&db.pool, "interrupted", 0).await,
+    (
+      WorkflowRunStatus::Failed,
+      true,
+      vec![
+        (1, Some(2), LogLevel::Info, "hi".into()),
+        (
+          2,
+          None,
+          LogLevel::Error,
+          "the server stopped during the run".into()
+        ),
+      ]
+    )
+  );
+  assert_eq!(
+    run_log(&db.pool, "finished", 0).await,
+    (WorkflowRunStatus::Completed, true, Vec::new())
+  );
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn deleting_a_workflow_removes_its_runs_and_their_logs() {
+  let db = TempDb::open().await;
+  for (run, id) in [("run-a", "a"), ("run-b", "b")] {
+    insert_workflow_run(&db.pool, run, &workflow(id, "triage"))
+      .await
+      .unwrap();
+    append_workflow_run_log(&db.pool, run, None, LogLevel::Info, &"hi".into())
+      .await
+      .unwrap();
+  }
+
+  delete_workflow_data(&db.pool, "a").await.unwrap();
+  assert_eq!(get_workflow_run(&db.pool, "run-a", 0).await.unwrap(), None);
+  assert_eq!(run_log(&db.pool, "run-b", 0).await.2.len(), 1);
+  // A run saved again under a deleted run's id starts a fresh log.
+  insert_workflow_run(&db.pool, "run-a", &workflow("a", "triage"))
+    .await
+    .unwrap();
+  assert_eq!(run_log(&db.pool, "run-a", 0).await.2, []);
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn reads_and_writes_workflow_storage_items() {
+  let db = TempDb::open().await;
+  let item = async |db: &TempDb, workflow: &str, key: &str| {
+    get_workflow_storage_item(&db.pool, workflow, key)
+      .await
+      .unwrap()
+  };
+  assert_eq!(item(&db, "a", "k").await, None);
+
+  set_workflow_storage_item(&db.pool, "a", "k", "1")
+    .await
+    .unwrap();
+  set_workflow_storage_item(&db.pool, "a", "k", "2")
+    .await
+    .unwrap();
+  set_workflow_storage_item(&db.pool, "a", "j", "3")
+    .await
+    .unwrap();
+  set_workflow_storage_item(&db.pool, "b", "k", "4")
+    .await
+    .unwrap();
+  assert_eq!(item(&db, "a", "k").await.as_deref(), Some("2"));
+
+  remove_workflow_storage_item(&db.pool, "a", "k")
+    .await
+    .unwrap();
+  assert_eq!(item(&db, "a", "k").await, None);
+  assert_eq!(item(&db, "a", "j").await.as_deref(), Some("3"));
+
+  clear_workflow_storage(&db.pool, "a").await.unwrap();
+  assert_eq!(item(&db, "a", "j").await, None);
+  assert_eq!(item(&db, "b", "k").await.as_deref(), Some("4"));
+  db.remove().await;
+}
+
+#[tokio::test]
+async fn deleting_a_workflow_removes_only_its_storage() {
+  let db = TempDb::open().await;
+  for workflow in ["a", "b"] {
+    set_workflow_storage_item(&db.pool, workflow, "key", workflow)
+      .await
+      .unwrap();
+  }
+
+  delete_workflow_data(&db.pool, "a").await.unwrap();
+  assert_eq!(
+    get_workflow_storage_item(&db.pool, "a", "key")
+      .await
+      .unwrap(),
+    None
+  );
+  assert_eq!(
+    get_workflow_storage_item(&db.pool, "b", "key")
+      .await
+      .unwrap()
+      .as_deref(),
+    Some("b")
+  );
+  db.remove().await;
+}

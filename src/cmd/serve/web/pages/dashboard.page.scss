@@ -1,0 +1,38 @@
+.page-dashboard {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 8px;
+}
+
+.dashboard-search {
+  display: flex;
+  width: 280px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--muted);
+
+  .icon {
+    width: 14px;
+    height: 14px;
+  }
+
+  input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 0;
+    border: none;
+    background: none;
+    outline: none;
+  }
+}
+
+.dashboard-search-hint {
+  margin: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}

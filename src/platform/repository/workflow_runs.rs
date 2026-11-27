@@ -1,0 +1,338 @@
+use sqlx::Row;
+use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteRow;
+
+use super::RepositoryError;
+use super::workflows::encode;
+use crate::platform::workflow_files::Workflow;
+use crate::platform::workflow_files::WorkflowLink;
+use crate::platform::workflow_files::WorkflowNode;
+
+/// A run of a workflow, saved when it starts. Times are milliseconds since the Unix epoch.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct WorkflowRun {
+  pub id: String,
+  pub workflow_id: String,
+  /// `None` for runs saved before the name was recorded.
+  pub workflow_name: Option<String>,
+  pub status: WorkflowRunStatus,
+  pub started_at: i64,
+  pub finished_at: Option<i64>,
+}
+
+/// The nodes and links a workflow run started with.
+#[derive(Debug, PartialEq)]
+pub struct WorkflowRunGraph {
+  pub nodes: Vec<WorkflowNode>,
+  pub links: Vec<WorkflowLink>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+/// Whether a workflow run is going on, and how it ended. A run fails when any of its steps does,
+/// and is cancelled when a later run of the same workflow with the same concurrency key replaced
+/// it.
+pub enum WorkflowRunStatus {
+  Running,
+  Completed,
+  Failed,
+  Cancelled,
+}
+
+/// A line of a workflow run's log. Lines are numbered from 1 by `seq` in the order they were
+/// written. Times are milliseconds since the Unix epoch.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct WorkflowRunLog {
+  pub seq: i64,
+  /// The node the line is about, if any.
+  pub node_id: Option<u64>,
+  pub level: LogLevel,
+  pub value: serde_json::Value,
+  pub logged_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+/// `Info` lines come from Debug/Log nodes, `Error` lines from what went wrong in the run.
+pub enum LogLevel {
+  Info,
+  Error,
+}
+
+pub(super) async fn migrate(pool: &SqlitePool) -> Result<(), RepositoryError> {
+  sqlx::query(
+    "CREATE TABLE IF NOT EXISTS workflow_runs (
+      id TEXT PRIMARY KEY NOT NULL,
+      workflow_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      started_at INTEGER NOT NULL,
+      finished_at INTEGER,
+      workflow_name TEXT,
+      nodes TEXT,
+      links TEXT
+    )",
+  )
+  .execute(pool)
+  .await
+  .map_err(RepositoryError::Migrate)?;
+
+  sqlx::query(
+    "CREATE TABLE IF NOT EXISTS workflow_run_logs (
+      workflow_run_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      node_id INTEGER,
+      level TEXT NOT NULL,
+      value TEXT NOT NULL,
+      logged_at INTEGER NOT NULL,
+      PRIMARY KEY (workflow_run_id, seq)
+    )",
+  )
+  .execute(pool)
+  .await
+  .map_err(RepositoryError::Migrate)?;
+  Ok(())
+}
+
+/// Saves run `id` of `workflow` as running, started now, with the name, nodes and links it ran.
+pub async fn insert_workflow_run(
+  pool: &SqlitePool,
+  id: &str,
+  workflow: &Workflow,
+) -> Result<(), RepositoryError> {
+  let (nodes, links) = encode(workflow)?;
+  sqlx::query(
+    "INSERT INTO workflow_runs (id, workflow_id, workflow_name, nodes, links, status, started_at)
+    VALUES (?, ?, ?, ?, ?, 'running', CAST(unixepoch('subsec') * 1000 AS INTEGER))",
+  )
+  .bind(id)
+  .bind(&workflow.id)
+  .bind(&workflow.name)
+  .bind(nodes)
+  .bind(links)
+  .execute(pool)
+  .await
+  .map_err(RepositoryError::InsertWorkflowRun)?;
+  Ok(())
+}
+
+/// Adds a line after the last one of run `workflow_run_id`'s log.
+pub async fn append_workflow_run_log(
+  pool: &SqlitePool,
+  workflow_run_id: &str,
+  node_id: Option<u64>,
+  level: LogLevel,
+  value: &serde_json::Value,
+) -> Result<(), RepositoryError> {
+  let node_id = node_id
+    .map(|id| i64::try_from(id).map_err(|_| RepositoryError::NodeIdTooLarge(id)))
+    .transpose()?;
+  sqlx::query(
+    "INSERT INTO workflow_run_logs (workflow_run_id, seq, node_id, level, value, logged_at)
+    SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?, CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    FROM workflow_run_logs WHERE workflow_run_id = ?",
+  )
+  .bind(workflow_run_id)
+  .bind(node_id)
+  .bind(level_as_str(level))
+  .bind(value.to_string())
+  .bind(workflow_run_id)
+  .execute(pool)
+  .await
+  .map_err(RepositoryError::AppendWorkflowRunLog)?;
+  Ok(())
+}
+
+/// Sets run `id`'s status and finishes it now.
+pub async fn finish_workflow_run(
+  pool: &SqlitePool,
+  id: &str,
+  status: WorkflowRunStatus,
+) -> Result<(), RepositoryError> {
+  sqlx::query(
+    "UPDATE workflow_runs SET status = ?, finished_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    WHERE id = ?",
+  )
+  .bind(status_as_str(status))
+  .bind(id)
+  .execute(pool)
+  .await
+  .map_err(RepositoryError::FinishWorkflowRun)?;
+  Ok(())
+}
+
+/// Run `id` with the graph it started with and the lines of its log after `after_seq`, in order, or
+/// `None` if it is not saved.
+pub async fn get_workflow_run(
+  pool: &SqlitePool,
+  id: &str,
+  after_seq: i64,
+) -> Result<Option<(WorkflowRun, Option<WorkflowRunGraph>, Vec<WorkflowRunLog>)>, RepositoryError> {
+  let Some(row) = sqlx::query(
+    "SELECT id, workflow_id, workflow_name, nodes, links, status, started_at, finished_at
+    FROM workflow_runs WHERE id = ?",
+  )
+  .bind(id)
+  .fetch_optional(pool)
+  .await
+  .map_err(RepositoryError::GetWorkflowRun)?
+  else {
+    return Ok(None);
+  };
+  let run = run_from_row(&row, RepositoryError::GetWorkflowRun)?;
+  let nodes: Option<String> = row
+    .try_get("nodes")
+    .map_err(RepositoryError::GetWorkflowRun)?;
+  let links: Option<String> = row
+    .try_get("links")
+    .map_err(RepositoryError::GetWorkflowRun)?;
+  let graph = match (nodes, links) {
+    (Some(nodes), Some(links)) => Some(WorkflowRunGraph {
+      nodes: serde_json::from_str(&nodes).map_err(RepositoryError::DecodeWorkflow)?,
+      links: serde_json::from_str(&links).map_err(RepositoryError::DecodeWorkflow)?,
+    }),
+    _ => None,
+  };
+
+  let rows = sqlx::query(
+    "SELECT seq, node_id, level, value, logged_at FROM workflow_run_logs
+    WHERE workflow_run_id = ? AND seq > ? ORDER BY seq",
+  )
+  .bind(id)
+  .bind(after_seq)
+  .fetch_all(pool)
+  .await
+  .map_err(RepositoryError::GetWorkflowRun)?;
+  let mut logs = Vec::with_capacity(rows.len());
+  for row in &rows {
+    logs.push(log_from_row(id, row)?);
+  }
+  Ok(Some((run, graph, logs)))
+}
+
+/// Every saved workflow run, most recently started first.
+pub async fn list_workflow_runs(pool: &SqlitePool) -> Result<Vec<WorkflowRun>, RepositoryError> {
+  let rows = sqlx::query(
+    "SELECT id, workflow_id, workflow_name, status, started_at, finished_at FROM workflow_runs
+    ORDER BY started_at DESC, id",
+  )
+  .fetch_all(pool)
+  .await
+  .map_err(RepositoryError::ListWorkflowRuns)?;
+  let mut runs = Vec::with_capacity(rows.len());
+  for row in &rows {
+    runs.push(run_from_row(row, RepositoryError::ListWorkflowRuns)?);
+  }
+  Ok(runs)
+}
+
+/// Fails every run still saved as running, adding a line to its log saying why. Their progress is
+/// held in memory, so none of them goes on once the server restarts.
+pub async fn fail_interrupted_workflow_runs(pool: &SqlitePool) -> Result<(), RepositoryError> {
+  let mut transaction = pool
+    .begin()
+    .await
+    .map_err(RepositoryError::FailInterruptedWorkflowRuns)?;
+  sqlx::query(
+    "INSERT INTO workflow_run_logs (workflow_run_id, seq, node_id, level, value, logged_at)
+    SELECT id,
+      COALESCE((SELECT MAX(seq) FROM workflow_run_logs WHERE workflow_run_id = workflow_runs.id), 0) + 1,
+      NULL, 'error', '\"the server stopped during the run\"',
+      CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    FROM workflow_runs WHERE status = 'running'",
+  )
+  .execute(&mut *transaction)
+  .await
+  .map_err(RepositoryError::FailInterruptedWorkflowRuns)?;
+  sqlx::query(
+    "UPDATE workflow_runs
+    SET status = 'failed', finished_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    WHERE status = 'running'",
+  )
+  .execute(&mut *transaction)
+  .await
+  .map_err(RepositoryError::FailInterruptedWorkflowRuns)?;
+  transaction
+    .commit()
+    .await
+    .map_err(RepositoryError::FailInterruptedWorkflowRuns)
+}
+
+fn run_from_row(
+  row: &SqliteRow,
+  query_error: fn(sqlx::Error) -> RepositoryError,
+) -> Result<WorkflowRun, RepositoryError> {
+  let id: String = row.try_get("id").map_err(query_error)?;
+  let status: String = row.try_get("status").map_err(query_error)?;
+  let Some(status) = parse_status(&status) else {
+    return Err(RepositoryError::UnknownWorkflowRunStatus { id, status });
+  };
+  Ok(WorkflowRun {
+    id,
+    workflow_id: row.try_get("workflow_id").map_err(query_error)?,
+    workflow_name: row.try_get("workflow_name").map_err(query_error)?,
+    status,
+    started_at: row.try_get("started_at").map_err(query_error)?,
+    finished_at: row.try_get("finished_at").map_err(query_error)?,
+  })
+}
+
+fn log_from_row(
+  workflow_run_id: &str,
+  row: &SqliteRow,
+) -> Result<WorkflowRunLog, RepositoryError> {
+  let level: String = row
+    .try_get("level")
+    .map_err(RepositoryError::GetWorkflowRun)?;
+  let level = match level.as_str() {
+    "info" => LogLevel::Info,
+    "error" => LogLevel::Error,
+    _ => {
+      return Err(RepositoryError::UnknownLogLevel {
+        id: workflow_run_id.to_owned(),
+        level,
+      });
+    }
+  };
+  let value: String = row
+    .try_get("value")
+    .map_err(RepositoryError::GetWorkflowRun)?;
+  Ok(WorkflowRunLog {
+    seq: row
+      .try_get("seq")
+      .map_err(RepositoryError::GetWorkflowRun)?,
+    node_id: row
+      .try_get("node_id")
+      .map_err(RepositoryError::GetWorkflowRun)?,
+    level,
+    value: serde_json::from_str(&value).map_err(RepositoryError::DecodeLogValue)?,
+    logged_at: row
+      .try_get("logged_at")
+      .map_err(RepositoryError::GetWorkflowRun)?,
+  })
+}
+
+fn level_as_str(level: LogLevel) -> &'static str {
+  match level {
+    LogLevel::Info => "info",
+    LogLevel::Error => "error",
+  }
+}
+
+fn status_as_str(status: WorkflowRunStatus) -> &'static str {
+  match status {
+    WorkflowRunStatus::Running => "running",
+    WorkflowRunStatus::Completed => "completed",
+    WorkflowRunStatus::Failed => "failed",
+    WorkflowRunStatus::Cancelled => "cancelled",
+  }
+}
+
+fn parse_status(status: &str) -> Option<WorkflowRunStatus> {
+  match status {
+    "running" => Some(WorkflowRunStatus::Running),
+    "completed" => Some(WorkflowRunStatus::Completed),
+    "failed" => Some(WorkflowRunStatus::Failed),
+    "cancelled" => Some(WorkflowRunStatus::Cancelled),
+    _ => None,
+  }
+}

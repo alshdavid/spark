@@ -1,0 +1,641 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
+
+use super::HandlerContext;
+use super::api_prompts_post::PromptRequest;
+use super::api_prompts_post::Rejection;
+use super::api_prompts_post::SystemPromptReference;
+use super::api_prompts_post::ThinkingLevel;
+use super::api_prompts_post::create_workspace;
+use super::api_prompts_post::remove_workspace;
+use super::api_prompts_post::start;
+use super::api_prompts_post::tmp_env;
+use crate::cmd::serve::config::Config;
+use crate::platform::harness_event;
+use crate::platform::harness_event::RunStatus;
+use crate::platform::model_api;
+use crate::platform::quickjs::QuickJsError;
+use crate::platform::repository;
+use crate::platform::repository::LogLevel;
+use crate::platform::repository::WorkflowRunStatus;
+use crate::platform::skill::Skill;
+use crate::platform::skill_files;
+use crate::platform::workflow;
+use crate::platform::workflow::AgentHarness;
+use crate::platform::workflow::Claim;
+use crate::platform::workflow::Log;
+use crate::platform::workflow::ModelApiCall;
+use crate::platform::workflow::RunError;
+use crate::platform::workflow_files;
+use crate::platform::workflow_files::Workflow;
+use crate::platform::workflow_files::WorkflowFilesError;
+
+/// Largest webhook body accepted, in bytes.
+const MAX_BODY: u64 = 1024 * 1024;
+
+/// What a run reaches its prompts and its log through.
+#[derive(Clone)]
+struct PromptHost {
+  ctx: HandlerContext,
+  workflow_id: String,
+  workflow_run_id: String,
+  workspace: PathBuf,
+  workdir: PathBuf,
+  tmp_dir: PathBuf,
+  cancel: CancellationToken,
+}
+
+impl workflow::Host for PromptHost {
+  async fn run_prompt(
+    &self,
+    node: u64,
+    prompt: AgentHarness,
+    text: String,
+  ) -> Result<String, String> {
+    let mut skills = Vec::with_capacity(prompt.skills.len());
+    for id in &prompt.skills {
+      match skill_files::get(&self.ctx.skills_dir, id).await {
+        Ok(Some(saved)) => skills.push(Skill {
+          name: saved.name,
+          files: saved.files,
+        }),
+        Ok(None) => return Err(format!("node {node} has unknown skill {id}")),
+        Err(error) => {
+          return Err(format!(
+            "node {node} has an unusable skill {id}: {:#}",
+            anyhow::Error::from(error)
+          ));
+        }
+      }
+    }
+    let mut request = prompt_request(
+      &self.ctx,
+      node,
+      prompt,
+      text,
+      &self.workflow_id,
+      &self.workflow_run_id,
+      &self.workspace,
+    )?;
+    request.skill_contents = skills;
+    if self.cancel.is_cancelled() {
+      return Err("not started, as the run was cancelled".to_owned());
+    }
+    let started = match start(self.ctx.clone(), request).await {
+      Ok(Ok(started)) => started,
+      Ok(Err(Rejection::Invalid(error))) => return Err(format!("unable to start: {error}")),
+      Ok(Err(Rejection::ShuttingDown)) => {
+        return Err("not started, as the server is shutting down".to_owned());
+      }
+      Err(error) => return Err(format!("unable to start: {error:#}")),
+    };
+    let mut finished = started.finished;
+    let status = tokio::select! {
+      status = &mut finished => status,
+      () = self.cancel.cancelled() => {
+        if let Err(error) = self.ctx.prompts.cancel(&started.id).await {
+          eprintln!(
+            "unable to cancel prompt {}, as its run was cancelled: {error:#}",
+            started.id
+          );
+        }
+        finished.await
+      }
+    };
+    let result = match status {
+      Ok(Some(RunStatus::Completed)) => Ok(()),
+      Ok(Some(RunStatus::Failed)) => Err(format!("prompt {} failed", started.id)),
+      Ok(Some(RunStatus::Aborted)) => Err(format!("prompt {} was aborted", started.id)),
+      Ok(None) => Err(format!("prompt {} stopped recording", started.id)),
+      Err(error) => Err(format!("stopped recording prompt {}: {error}", started.id)),
+    };
+    result?;
+    match repository::get_prompt_run_events(&self.ctx.db, &started.id).await {
+      Ok(Some(events)) => Ok(harness_event::response(&events)),
+      Ok(None) => Err(format!("prompt {} was not saved", started.id)),
+      Err(error) => Err(format!("unable to read prompt {}: {error}", started.id)),
+    }
+  }
+
+  async fn call_model_api(
+    &self,
+    node: u64,
+    call: ModelApiCall,
+    text: String,
+  ) -> Result<String, String> {
+    if self.cancel.is_cancelled() {
+      return Err("not started, as the run was cancelled".to_owned());
+    }
+    let config = self.ctx.config();
+    let (api, request) = model_api_request(&config.config, node, &call, &text)?;
+    let key = (self.workflow_run_id.clone(), node);
+    self.ctx.model_api_calls.lock().insert(key.clone());
+    let result = tokio::select! {
+      result = model_api::send(&api, &request) => result
+        .map_err(|error| format!("{:#}", anyhow::Error::new(error))),
+      () = self.cancel.cancelled() => {
+        Err("cancelled, as the run was cancelled".to_owned())
+      }
+    };
+    self.ctx.model_api_calls.lock().remove(&key);
+    result
+  }
+
+  fn shell_command(
+    &self,
+    program: &str,
+  ) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command
+      .env_clear()
+      .current_dir(&self.workdir)
+      .envs(tmp_env(&self.tmp_dir));
+    for name in ["PATH", "HOME"] {
+      if let Some(value) = std::env::var_os(name) {
+        command.env(name, value);
+      }
+    }
+    command
+  }
+
+  async fn log(
+    &self,
+    line: Log,
+  ) {
+    log(
+      &self.ctx,
+      &self.workflow_run_id,
+      Some(line.node),
+      line.level,
+      &line.value,
+    )
+    .await;
+  }
+}
+
+/// Starts a run of the workflow the token addresses, with the request as its event, and responds
+/// with the run's id while it goes on in the background.
+///
+/// A `concurrency_key` query parameter cancels the running run of this workflow with the same key,
+/// and this run starts once that one has stopped.
+pub async fn api_webhooks_token_post(
+  mut req: uhttp::Request,
+  res: uhttp::Response,
+  ctx: HandlerContext,
+) -> uhttp::HandlerResult {
+  let Some(token) = req
+    .params
+    .get("token")
+    .filter(|token| token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+  else {
+    return res
+      .status(404)
+      .json(serde_json::json!({ "error": "unknown webhook" }));
+  };
+
+  let concurrency_key = match concurrency_key(&req) {
+    Ok(key) => key,
+    Err(error) => {
+      return res
+        .status(400)
+        .json(serde_json::json!({ "error": format!("invalid query: {error}") }));
+    }
+  };
+
+  let mut body = Vec::new();
+  if let Err(error) = (&mut req.body)
+    .take(MAX_BODY + 1)
+    .read_to_end(&mut body)
+    .await
+  {
+    return res
+      .status(400)
+      .json(serde_json::json!({ "error": format!("invalid request body: {error}") }));
+  }
+  if !matches!(u64::try_from(body.len()), Ok(len) if len <= MAX_BODY) {
+    return res.status(413).json(
+      serde_json::json!({ "error": format!("request body is larger than {MAX_BODY} bytes") }),
+    );
+  }
+
+  let unknown = || serde_json::json!({ "error": "unknown webhook" });
+  let Some(workflow_id) = repository::get_workflow_id_by_webhook_token(&ctx.db, token).await?
+  else {
+    return res.status(404).json(unknown());
+  };
+  let workflow = match workflow_files::get(&ctx.workflows_dir, &workflow_id).await {
+    Ok(Some(workflow)) => workflow,
+    Ok(None) => return res.status(404).json(unknown()),
+    Err(error @ WorkflowFilesError::Decode { .. }) => {
+      return res
+        .status(422)
+        .json(serde_json::json!({ "error": error_chain(&error) }));
+    }
+    Err(error) => return Err(error.into()),
+  };
+  if ctx.runs.is_closed() {
+    return res
+      .status(503)
+      .json(serde_json::json!({ "error": "server is shutting down" }));
+  }
+  let workflow_run_id = uuid::Uuid::new_v4().to_string();
+  repository::insert_workflow_run(&ctx.db, &workflow_run_id, &workflow).await?;
+  let claim = concurrency_key.map(|key| {
+    ctx
+      .concurrency_keys
+      .claim(&workflow.id, &key, &workflow_run_id)
+  });
+  if let Some(previous) = claim.as_ref().and_then(Claim::previous) {
+    log(
+      &ctx,
+      previous,
+      None,
+      LogLevel::Info,
+      &format!("replaced by run {workflow_run_id}").into(),
+    )
+    .await;
+  }
+  let cancel = claim
+    .as_ref()
+    .map_or_else(CancellationToken::new, |claim| claim.cancel().clone());
+  let event = event(&req, &body);
+  ctx
+    .workflow_runs
+    .lock()
+    .insert(workflow_run_id.clone(), cancel.clone());
+  let workflow_runs = Arc::clone(&ctx.workflow_runs);
+  let id = workflow_run_id.clone();
+  ctx.runs.clone().spawn(async move {
+    execute(ctx, workflow, id.clone(), event, claim, cancel).await;
+    workflow_runs.lock().remove(&id);
+  });
+  res
+    .status(200)
+    .json(serde_json::json!({ "workflow_run_id": workflow_run_id }))
+}
+
+/// The last `concurrency_key` of the request's query, or why the query cannot be read.
+fn concurrency_key(req: &uhttp::Request) -> anyhow::Result<Option<String>> {
+  let params: Vec<(String, String)> = match req.uri.query() {
+    Some(_) => req.query()?,
+    None => Vec::new(),
+  };
+  Ok(
+    params
+      .into_iter()
+      .rfind(|(name, _)| name == "concurrency_key")
+      .map(|(_, value)| value)
+      .filter(|value| !value.is_empty()),
+  )
+}
+
+/// The request that runs Agent Harness node `node` with `text`, or why it cannot run.
+fn prompt_request(
+  ctx: &HandlerContext,
+  node: u64,
+  prompt: AgentHarness,
+  text: String,
+  workflow_id: &str,
+  workflow_run_id: &str,
+  workspace: &Path,
+) -> Result<PromptRequest, String> {
+  let AgentHarness {
+    title,
+    harness,
+    model,
+    thinking_level,
+    system_prompt,
+    replace_system_prompt,
+    skills: _,
+  } = prompt;
+  if !ctx
+    .config()
+    .config
+    .harnesses
+    .iter()
+    .any(|known| known.name == harness)
+  {
+    return Err(format!("node {node} has unknown harness {harness}"));
+  }
+  let thinking_level = thinking_level
+    .map(|level| serde_json::from_value::<ThinkingLevel>(serde_json::Value::String(level)))
+    .transpose()
+    .map_err(|error| format!("node {node} has an unsupported thinking level: {error}"))?;
+  Ok(PromptRequest {
+    title,
+    system_prompt: system_prompt.map(|content| SystemPromptReference::Inline { content }),
+    system_prompt_try_replace: replace_system_prompt,
+    prompt: text,
+    harness,
+    model,
+    thinking_level,
+    skills: Vec::new(),
+    metadata: Some(HashMap::from([
+      ("workflow_id".to_owned(), workflow_id.to_owned()),
+      ("workflow_run_id".to_owned(), workflow_run_id.to_owned()),
+      ("workflow_node_id".to_owned(), node.to_string()),
+    ])),
+    concurrency_key: None,
+    system_prompt_content: None,
+    skill_contents: Vec::new(),
+    workspace: Some(workspace.to_owned()),
+  })
+}
+
+/// The model API `call` names and the request to send it, or why `node` cannot send it.
+fn model_api_request<'a>(
+  config: &'a Config,
+  node: u64,
+  call: &'a ModelApiCall,
+  text: &'a str,
+) -> Result<(model_api::ModelApi<'a>, model_api::Request<'a>), String> {
+  let Some(configured) = config.model_apis.iter().find(|api| api.name == call.api) else {
+    return Err(format!("node {node} has unknown model API {}", call.api));
+  };
+  let Some(model) = &call.model else {
+    return Err(format!("node {node} has no model"));
+  };
+  let thinking_level = match call.thinking_level.as_deref() {
+    None | Some("off") => model_api::ThinkingLevel::Off,
+    Some("low") => model_api::ThinkingLevel::Low,
+    Some("medium") => model_api::ThinkingLevel::Medium,
+    Some("high") => model_api::ThinkingLevel::High,
+    Some(level) => {
+      return Err(format!(
+        "node {node} has an unsupported thinking level {level}"
+      ));
+    }
+  };
+  let api = model_api::ModelApi {
+    api: configured.api,
+    base_url: &configured.base_url,
+    api_key: configured.api_key.as_deref(),
+  };
+  let request = model_api::Request {
+    model,
+    prompt: text,
+    system_prompt: call.system_prompt.as_deref(),
+    max_output_tokens: call.max_output_tokens.unwrap_or(4096),
+    temperature: call.temperature,
+    thinking_level,
+  };
+  Ok((api, request))
+}
+
+/// The request as the workflow's prompts see it. Leaves out the path, which holds the webhook
+/// token, and headers that commonly carry credentials.
+fn event(
+  req: &uhttp::Request,
+  body: &[u8],
+) -> serde_json::Value {
+  let mut headers = serde_json::Map::new();
+  for name in req.headers.keys() {
+    let name = name.as_str();
+    let secret = matches!(name, "authorization" | "proxy-authorization" | "cookie")
+      || ["token", "secret", "signature", "key"]
+        .iter()
+        .any(|word| name.contains(word));
+    if secret {
+      continue;
+    }
+    let values: Vec<String> = req
+      .headers
+      .get_all(name)
+      .iter()
+      .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+      .collect();
+    headers.insert(name.to_owned(), values.join(", ").into());
+  }
+  let body = serde_json::from_slice(body)
+    .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(body).into_owned()));
+  serde_json::json!({
+    "method": req.method.as_str(),
+    "headers": headers,
+    "query": req.uri.query(),
+    "body": body,
+  })
+}
+
+/// Waits for the run this one replaced to stop, then plans the workflow, checks every Agent Harness
+/// against the configured harnesses, and runs it until no node is running, a node fails, or the run
+/// is cancelled. Logs what goes wrong, cancels the prompt still going when the run is cancelled, and
+/// finishes the run.
+async fn execute(
+  ctx: HandlerContext,
+  workflow: Workflow,
+  workflow_run_id: String,
+  event: serde_json::Value,
+  claim: Option<Claim>,
+  cancel: CancellationToken,
+) {
+  if !waited_for_previous(&ctx, &workflow_run_id, claim.as_ref()).await {
+    finish(&ctx, &workflow_run_id, WorkflowRunStatus::Cancelled).await;
+    return;
+  }
+  let plan = match workflow::plan(&workflow) {
+    Ok(plan) => plan,
+    Err(error) => {
+      end(
+        &ctx,
+        &workflow_run_id,
+        None,
+        LogLevel::Error,
+        &error.to_string(),
+        WorkflowRunStatus::Failed,
+      )
+      .await;
+      return;
+    }
+  };
+  let workspace = ctx.home_dir.join("workspaces").join(&workflow_run_id);
+  if let Some((node, error)) =
+    unsupported_node(&ctx, &plan, &workflow, &workflow_run_id, &workspace)
+  {
+    end(
+      &ctx,
+      &workflow_run_id,
+      Some(node),
+      LogLevel::Error,
+      &error,
+      WorkflowRunStatus::Failed,
+    )
+    .await;
+    return;
+  }
+  let (workdir, tmp_dir) = match create_workspace(&workspace).await {
+    Ok(dirs) => dirs,
+    Err(error) => {
+      end(
+        &ctx,
+        &workflow_run_id,
+        None,
+        LogLevel::Error,
+        &format!("{error:#}"),
+        WorkflowRunStatus::Failed,
+      )
+      .await;
+      return;
+    }
+  };
+  let host = PromptHost {
+    ctx: ctx.clone(),
+    workflow_id: workflow.id.clone(),
+    workflow_run_id: workflow_run_id.clone(),
+    workspace,
+    workdir,
+    tmp_dir,
+    cancel: cancel.clone(),
+  };
+  let workflows = &ctx.config().config.workflows;
+  let result = plan
+    .run(
+      event,
+      std::sync::Arc::clone(&workflows.env),
+      // Saturating, as a limit too large to count in bytes means no limit.
+      workflows.heap_limit.saturating_mul(1024 * 1024),
+      workflow::LocalStorage::new(ctx.db.clone(), workflow.id.clone()),
+      host.clone(),
+      cancel.clone(),
+    )
+    .await;
+  remove_workspace(&host.workspace).await;
+  let Err(error) = result else {
+    finish(&ctx, &workflow_run_id, WorkflowRunStatus::Completed).await;
+    return;
+  };
+  let mut message = error_chain(&error);
+  if let RunError::TypeScript {
+    source: QuickJsError::Exception { stack, .. },
+    ..
+  } = &error
+    && !stack.is_empty()
+  {
+    message.push('\n');
+    message.push_str(stack);
+  }
+  let (level, status) = if cancel.is_cancelled() {
+    (LogLevel::Info, WorkflowRunStatus::Cancelled)
+  } else {
+    (LogLevel::Error, WorkflowRunStatus::Failed)
+  };
+  end(
+    &ctx,
+    &workflow_run_id,
+    Some(error.node()),
+    level,
+    &message,
+    status,
+  )
+  .await;
+}
+
+/// The first node of `plan` the configuration cannot run, and why.
+fn unsupported_node(
+  ctx: &HandlerContext,
+  plan: &workflow::Plan,
+  workflow: &Workflow,
+  workflow_run_id: &str,
+  workspace: &Path,
+) -> Option<(u64, String)> {
+  let config = ctx.config();
+  for (node, prompt) in plan.prompts() {
+    let request = prompt_request(
+      ctx,
+      node,
+      prompt.clone(),
+      String::new(),
+      &workflow.id,
+      workflow_run_id,
+      workspace,
+    );
+    if let Err(error) = request {
+      return Some((node, error));
+    }
+  }
+  for (node, call) in plan.model_api_calls() {
+    if let Err(error) = model_api_request(&config.config, node, call, "") {
+      return Some((node, error));
+    }
+  }
+  None
+}
+
+/// `error` followed by each of its causes, joined by `: `.
+fn error_chain(error: &dyn std::error::Error) -> String {
+  let mut message = error.to_string();
+  let mut source = error.source();
+  while let Some(cause) = source {
+    message.push_str(": ");
+    message.push_str(&cause.to_string());
+    source = cause.source();
+  }
+  message
+}
+
+/// Waits for the run `claim` replaced to stop, and whether this run may go on rather than end
+/// cancelled.
+async fn waited_for_previous(
+  ctx: &HandlerContext,
+  workflow_run_id: &str,
+  claim: Option<&Claim>,
+) -> bool {
+  let Some(claim) = claim else {
+    return true;
+  };
+  if let Some(previous) = claim.previous() {
+    log(
+      ctx,
+      workflow_run_id,
+      None,
+      LogLevel::Info,
+      &format!("waiting for run {previous} to stop").into(),
+    )
+    .await;
+  }
+  claim.previous_stopped().await;
+  !claim.cancel().is_cancelled()
+}
+
+/// Adds a line to the run's log, then records how it ended.
+async fn end(
+  ctx: &HandlerContext,
+  workflow_run_id: &str,
+  node: Option<u64>,
+  level: LogLevel,
+  message: &str,
+  status: WorkflowRunStatus,
+) {
+  log(ctx, workflow_run_id, node, level, &message.into()).await;
+  finish(ctx, workflow_run_id, status).await;
+}
+
+/// Records the run's `status`, or reports it on stderr when it cannot be saved.
+async fn finish(
+  ctx: &HandlerContext,
+  workflow_run_id: &str,
+  status: WorkflowRunStatus,
+) {
+  if let Err(error) = repository::finish_workflow_run(&ctx.db, workflow_run_id, status).await {
+    eprintln!("workflow run {workflow_run_id}: unable to finish as {status:?}: {error}");
+  }
+}
+
+/// Adds a line to the run's log, or reports it on stderr when it cannot be saved.
+async fn log(
+  ctx: &HandlerContext,
+  workflow_run_id: &str,
+  node: Option<u64>,
+  level: LogLevel,
+  value: &serde_json::Value,
+) {
+  if let Err(error) =
+    repository::append_workflow_run_log(&ctx.db, workflow_run_id, node, level, value).await
+  {
+    eprintln!("workflow run {workflow_run_id}: unable to log {value} for node {node:?}: {error}");
+  }
+}

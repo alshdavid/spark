@@ -1,0 +1,6 @@
+#!/bin/sh
+
+SPARK_HOME="$(cd "$(dirname "$0")/.." && pwd)/target/spark_home"
+mkdir -p "$SPARK_HOME"
+
+exec watchexec -w src -e rs -r -d 300 -- spark "$@"

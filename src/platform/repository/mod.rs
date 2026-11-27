@@ -1,0 +1,155 @@
+mod prompt_runs;
+mod recipes;
+#[cfg(test)]
+mod test;
+mod workflow_runs;
+mod workflow_storage;
+mod workflow_webhooks;
+mod workflows;
+
+use std::path::Path;
+
+pub use prompt_runs::NewPromptRun;
+pub use prompt_runs::PromptRunSummary;
+pub use prompt_runs::delete_prompt_run;
+pub use prompt_runs::get_prompt_run_events;
+pub use prompt_runs::insert_prompt_run;
+pub use prompt_runs::list_prompt_runs;
+pub use recipes::Recipe;
+pub use recipes::RecipeSkill;
+pub use recipes::RecipeSystemPrompt;
+pub use recipes::delete_recipe;
+pub use recipes::get_recipe;
+pub use recipes::insert_recipe;
+pub use recipes::list_recipes;
+pub use recipes::update_recipe;
+use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+pub use workflow_runs::LogLevel;
+pub use workflow_runs::WorkflowRun;
+pub use workflow_runs::WorkflowRunGraph;
+pub use workflow_runs::WorkflowRunLog;
+pub use workflow_runs::WorkflowRunStatus;
+pub use workflow_runs::append_workflow_run_log;
+pub use workflow_runs::fail_interrupted_workflow_runs;
+pub use workflow_runs::finish_workflow_run;
+pub use workflow_runs::get_workflow_run;
+pub use workflow_runs::insert_workflow_run;
+pub use workflow_runs::list_workflow_runs;
+pub use workflow_storage::clear_workflow_storage;
+pub use workflow_storage::get_workflow_storage_item;
+pub use workflow_storage::remove_workflow_storage_item;
+pub use workflow_storage::set_workflow_storage_item;
+pub use workflow_webhooks::get_or_create_webhook_token;
+pub use workflow_webhooks::get_workflow_id_by_webhook_token;
+pub use workflows::delete_workflow_data;
+
+/// Failure to open or query the Spark database.
+#[derive(Debug, thiserror::Error)]
+pub enum RepositoryError {
+  #[error("unable to open the database")]
+  Open(#[source] sqlx::Error),
+  /// A table could not be created or upgraded.
+  #[error("unable to migrate the database")]
+  Migrate(#[source] sqlx::Error),
+  /// A prompt run's events could not be encoded as JSON.
+  #[error("unable to encode prompt run events")]
+  EncodeEvents(#[source] serde_json::Error),
+  /// A prompt run's metadata could not be encoded as JSON.
+  #[error("unable to encode prompt run metadata")]
+  EncodeMetadata(#[source] serde_json::Error),
+  #[error("unable to save prompt run")]
+  InsertPromptRun(#[source] sqlx::Error),
+  #[error("unable to list prompt runs")]
+  ListPromptRuns(#[source] sqlx::Error),
+  /// A stored prompt run has a status this version does not know.
+  #[error("prompt run {id} has unknown status {status:?}")]
+  UnknownRunStatus { id: String, status: String },
+  #[error("unable to delete prompt run")]
+  DeletePromptRun(#[source] sqlx::Error),
+  #[error("unable to read prompt run events")]
+  GetPromptRunEvents(#[source] sqlx::Error),
+  /// A stored prompt run's events are not valid JSON for this version.
+  #[error("unable to decode prompt run events")]
+  DecodeEvents(#[source] serde_json::Error),
+  /// A stored prompt run's metadata is not a JSON object of strings.
+  #[error("unable to decode prompt run metadata")]
+  DecodeMetadata(#[source] serde_json::Error),
+  /// A recipe's system prompt or skills could not be encoded as JSON.
+  #[error("unable to encode recipe")]
+  EncodeRecipe(#[source] serde_json::Error),
+  /// A stored recipe's system prompt or skills are not valid JSON for this version.
+  #[error("unable to decode recipe")]
+  DecodeRecipe(#[source] serde_json::Error),
+  #[error("unable to save recipe")]
+  InsertRecipe(#[source] sqlx::Error),
+  #[error("unable to list recipes")]
+  ListRecipes(#[source] sqlx::Error),
+  #[error("unable to read recipe")]
+  GetRecipe(#[source] sqlx::Error),
+  #[error("unable to update recipe")]
+  UpdateRecipe(#[source] sqlx::Error),
+  #[error("unable to delete recipe")]
+  DeleteRecipe(#[source] sqlx::Error),
+  /// A workflow's nodes or links could not be encoded as JSON.
+  #[error("unable to encode workflow")]
+  EncodeWorkflow(#[source] serde_json::Error),
+  /// A stored workflow's nodes or links are not valid JSON for this version.
+  #[error("unable to decode workflow")]
+  DecodeWorkflow(#[source] serde_json::Error),
+  #[error("unable to delete workflow")]
+  DeleteWorkflow(#[source] sqlx::Error),
+  #[error("unable to save workflow run")]
+  InsertWorkflowRun(#[source] sqlx::Error),
+  #[error("unable to add to workflow run log")]
+  AppendWorkflowRunLog(#[source] sqlx::Error),
+  /// SQLite integers are signed, so ids above `i64::MAX` cannot be saved.
+  #[error("node id {0} is too large to save")]
+  NodeIdTooLarge(u64),
+  #[error("unable to finish workflow run")]
+  FinishWorkflowRun(#[source] sqlx::Error),
+  #[error("unable to read workflow run")]
+  GetWorkflowRun(#[source] sqlx::Error),
+  #[error("unable to list workflow runs")]
+  ListWorkflowRuns(#[source] sqlx::Error),
+  /// A stored workflow run has a status this version does not know.
+  #[error("workflow run {id} has unknown status {status:?}")]
+  UnknownWorkflowRunStatus { id: String, status: String },
+  /// A stored line of a workflow run's log has a level this version does not know.
+  #[error("workflow run {id} has a log line with unknown level {level:?}")]
+  UnknownLogLevel { id: String, level: String },
+  /// A stored line of a workflow run's log is not valid JSON.
+  #[error("unable to decode workflow run log")]
+  DecodeLogValue(#[source] serde_json::Error),
+  #[error("unable to fail interrupted workflow runs")]
+  FailInterruptedWorkflowRuns(#[source] sqlx::Error),
+  #[error("unable to read workflow storage")]
+  GetWorkflowStorage(#[source] sqlx::Error),
+  #[error("unable to save workflow storage")]
+  SaveWorkflowStorage(#[source] sqlx::Error),
+  #[error("unable to generate a webhook token")]
+  GenerateWebhookToken,
+  #[error("unable to save webhook token")]
+  SaveWebhookToken(#[source] sqlx::Error),
+  #[error("unable to read webhook token")]
+  GetWebhookToken(#[source] sqlx::Error),
+}
+
+/// Opens the SQLite database at `path`, creating the file if it does not exist.
+pub async fn open(path: &Path) -> Result<SqlitePool, RepositoryError> {
+  let options = SqliteConnectOptions::new()
+    .filename(path)
+    .create_if_missing(true);
+  SqlitePool::connect_with(options)
+    .await
+    .map_err(RepositoryError::Open)
+}
+
+/// Creates or upgrades every table the repository owns.
+pub async fn migrate_all(pool: &SqlitePool) -> Result<(), RepositoryError> {
+  prompt_runs::migrate(pool).await?;
+  recipes::migrate(pool).await?;
+  workflow_webhooks::migrate(pool).await?;
+  workflow_runs::migrate(pool).await?;
+  workflow_storage::migrate(pool).await
+}

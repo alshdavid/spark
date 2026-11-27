@@ -1,0 +1,1081 @@
+mod concurrency_keys;
+mod storage;
+#[cfg(test)]
+mod test;
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::future::ready;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use concurrency_keys::Claim;
+pub use concurrency_keys::ConcurrencyKeys;
+use parking_lot::Mutex;
+pub use storage::LocalStorage;
+pub use storage::SessionStorage;
+use tokio_util::sync::CancellationToken;
+
+use crate::platform::quickjs;
+use crate::platform::quickjs::QuickJsError;
+use crate::platform::quickjs::QuickjsBindings;
+use crate::platform::repository;
+use crate::platform::repository::LogLevel;
+use crate::platform::repository::RepositoryError;
+use crate::platform::workflow_files::AGENT_HARNESS;
+use crate::platform::workflow_files::TEXT;
+use crate::platform::workflow_files::TEXT_HANDLEBARS;
+use crate::platform::workflow_files::TYPESCRIPT;
+use crate::platform::workflow_files::TYPESCRIPT_SIMPLE;
+use crate::platform::workflow_files::Workflow;
+use crate::platform::workflow_files::WorkflowLink;
+use crate::platform::workflow_files::WorkflowNode;
+
+const TRIGGER_WEBHOOK: &str = "trigger_webhook";
+const MODEL_API: &str = "model_api";
+const DEBUG_LOG: &str = "debug_log";
+const MERGE: &str = "merge";
+const LOOP: &str = "loop";
+/// The field holding the names of a TypeScript node's outputs.
+const OUTPUTS_FIELD: &str = "outputs";
+/// The field holding how many times a Loop passes its input on before it breaks.
+const ITERATIONS_FIELD: &str = "iterations";
+/// The Loop output that passes values on until the loop has counted enough.
+const LOOP_OUTPUT: &str = "output";
+/// The Loop output that passes the value on once the loop has counted enough.
+const LOOP_BREAK: &str = "break";
+/// The Agent Harness input whose value, when linked, is the prompt's text.
+const PROMPT_INPUT: &str = "prompt";
+/// A Agent Harness input that, when linked, replaces the node's title.
+const TITLE_INPUT: &str = "title";
+/// A Agent Harness input whose value, when linked, is the prompt's system prompt.
+const SYSTEM_PROMPT_INPUT: &str = "system prompt";
+/// The input of Text (Handlebars), Debug/Log and TypeScript nodes.
+const VALUE_INPUT: &str = "input";
+/// How long a TypeScript node may run before it is stopped.
+const TYPESCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Most node runs a run may start; one more fails the run.
+const MAX_NODE_RUNS: usize = 1000;
+
+/// A workflow ready to run: the nodes the trigger leads to, and the nodes feeding those.
+#[derive(Debug)]
+pub struct Plan {
+  nodes: BTreeMap<u64, Node>,
+  /// The nodes with no linked inputs, which fire once when the run starts.
+  seeds: Vec<u64>,
+}
+
+#[derive(Debug)]
+struct Node {
+  kind: Kind,
+  links: Vec<Link>,
+  /// The names of the inputs that have a link into them from a node that fires.
+  inputs: BTreeSet<String>,
+  /// The text of the Text nodes linked into inputs, which every run of the node gets.
+  constants: BTreeMap<String, serde_json::Value>,
+}
+
+/// A link leaving a node from `output` into `to`'s `input`.
+#[derive(Debug)]
+struct Link {
+  output: String,
+  to: u64,
+  input: String,
+}
+
+#[derive(Debug, Clone)]
+enum Kind {
+  Event,
+  Template(String),
+  Log,
+  TypeScript(String),
+  Branching {
+    code: String,
+    outputs: BTreeSet<String>,
+  },
+  Merge,
+  Loop {
+    iterations: u64,
+  },
+  AgentHarness {
+    prompt: AgentHarness,
+    /// The prompt typed into the node, used when nothing is linked into it.
+    text: Option<String>,
+  },
+  ModelApi {
+    call: ModelApiCall,
+    /// The prompt typed into the node, used when nothing is linked into it.
+    text: Option<String>,
+  },
+  Text(String),
+}
+
+/// What a node worked out: one value, or a value for each output a branch took.
+enum Emitted {
+  One(serde_json::Value),
+  Branches(serde_json::Map<String, serde_json::Value>),
+}
+
+/// A line a node logs while it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Log {
+  pub node: u64,
+  pub level: LogLevel,
+  pub value: serde_json::Value,
+}
+
+/// The fields of a Agent Harness node, unchecked against the configured harnesses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentHarness {
+  pub title: Option<String>,
+  pub harness: String,
+  pub model: Option<String>,
+  pub thinking_level: Option<String>,
+  /// The node's system prompt, or the text linked into its system prompt input.
+  pub system_prompt: Option<String>,
+  /// Whether the system prompt replaces the harness's own, where the harness supports it.
+  pub replace_system_prompt: bool,
+  /// IDs of the saved skills the prompt runs with, in the order the node lists them.
+  pub skills: Vec<String>,
+}
+
+/// The fields of a Model API node, unchecked against the configured model APIs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelApiCall {
+  pub api: String,
+  pub model: Option<String>,
+  pub thinking_level: Option<String>,
+  pub max_output_tokens: Option<u64>,
+  pub temperature: Option<f64>,
+  pub system_prompt: Option<String>,
+}
+
+/// What a run needs from outside this module. A trait so tests can run workflows without
+/// harnesses or a database log.
+pub trait Host: Clone + Send + Sync + 'static {
+  /// Runs `prompt` with `text` for Agent Harness node `node`, and returns its response once it
+  /// completes, or why it did not complete.
+  fn run_prompt(
+    &self,
+    node: u64,
+    prompt: AgentHarness,
+    text: String,
+  ) -> impl Future<Output = Result<String, String>> + Send;
+
+  /// Sends `text` to model API `call` for Model API node `node`, and returns its response text,
+  /// or why it did not arrive.
+  fn call_model_api(
+    &self,
+    node: u64,
+    call: ModelApiCall,
+    text: String,
+  ) -> impl Future<Output = Result<String, String>> + Send;
+
+  /// A command that runs `program` for a TypeScript node's `$`: in the run's workspace, with an
+  /// environment that holds nothing of the server's beyond what commands need to run. The run's
+  /// `env` is added to it.
+  fn shell_command(
+    &self,
+    program: &str,
+  ) -> tokio::process::Command;
+
+  /// Adds `line` to the run's log.
+  fn log(
+    &self,
+    line: Log,
+  ) -> impl Future<Output = ()> + Send;
+}
+
+/// Why a workflow cannot run.
+#[derive(Debug, thiserror::Error)]
+pub enum PlanError {
+  #[error("the workflow has no webhook trigger")]
+  NoTrigger,
+  #[error("the workflow has more than one webhook trigger")]
+  MultipleTriggers,
+  #[error("more than one node has id {0}")]
+  DuplicateNode(u64),
+  #[error("a link refers to node {0}, which does not exist")]
+  UnknownNode(u64),
+  #[error("node {id} has type {kind}, which cannot run yet")]
+  UnsupportedNode { id: u64, kind: String },
+  #[error("node {node} has a link into its input {input:?}, which cannot take one yet")]
+  UnsupportedInput { node: u64, input: String },
+  #[error("node {node} has a field {field} of the wrong type")]
+  InvalidField { node: u64, field: &'static str },
+  #[error("node {0} has no harness")]
+  MissingHarness(u64),
+  #[error("node {0} has no model API")]
+  MissingModelApi(u64),
+  #[error("node {0} has outputs that are not a list of names")]
+  InvalidOutputs(u64),
+  #[error("a link leaves node {node} from its output {output:?}, which it does not have")]
+  UnknownOutput { node: u64, output: String },
+  #[error("node {node} has more than one value feeding its input {input:?}")]
+  MultipleValues { node: u64, input: String },
+}
+
+/// Why a run failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+  #[error("node {node} has a template that does not render")]
+  Template {
+    node: u64,
+    source: handlebars::RenderError,
+  },
+  #[error("node {node} failed")]
+  TypeScript { node: u64, source: QuickJsError },
+  #[error("node {node} returned a value for {output:?}, which is not one of its outputs")]
+  UnknownBranch { node: u64, output: String },
+  #[error("node {node} returned neither an object nor null")]
+  BranchNotObject { node: u64 },
+  #[error("{reason}")]
+  Prompt { node: u64, reason: String },
+  #[error("stopped after {MAX_NODE_RUNS} node runs")]
+  TooManyRuns { node: u64 },
+  #[error("cancelled before node {node}")]
+  Cancelled { node: u64 },
+}
+
+impl RunError {
+  /// The node that failed.
+  #[must_use]
+  pub fn node(&self) -> u64 {
+    match self {
+      Self::Template { node, .. }
+      | Self::TypeScript { node, .. }
+      | Self::UnknownBranch { node, .. }
+      | Self::BranchNotObject { node }
+      | Self::Prompt { node, .. }
+      | Self::TooManyRuns { node }
+      | Self::Cancelled { node } => *node,
+    }
+  }
+}
+
+/// What every node run of a plan shares.
+struct Shared<H> {
+  event: serde_json::Value,
+  env: Arc<serde_json::Map<String, serde_json::Value>>,
+  heap_limit: usize,
+  local: LocalStorage,
+  session_storage: SessionStorage,
+  host: H,
+}
+
+/// The run the workflow's webhook trigger starts: every node the trigger leads to, and the nodes
+/// feeding those. Nodes with no linked inputs fire when the run starts; the rest fire as values
+/// reach them.
+pub fn plan(workflow: &Workflow) -> Result<Plan, PlanError> {
+  let (nodes, needed) = needed(workflow)?;
+  check_supported(workflow, &nodes, &needed)?;
+  let mut planned = build(&needed, &nodes)?;
+  attach(&workflow.links, &needed, &mut planned)?;
+  let seeds = planned
+    .iter()
+    .filter(|(_, node)| node.inputs.is_empty() && !matches!(node.kind, Kind::Merge | Kind::Text(_)))
+    .map(|(id, _)| *id)
+    .collect();
+  Ok(Plan {
+    nodes: planned,
+    seeds,
+  })
+}
+
+/// The workflow's nodes by id, and the nodes the trigger leads to together with the nodes feeding
+/// those.
+fn needed(workflow: &Workflow) -> Result<(BTreeMap<u64, &WorkflowNode>, BTreeSet<u64>), PlanError> {
+  let mut nodes = BTreeMap::new();
+  let mut trigger = None;
+  for node in &workflow.nodes {
+    if nodes.insert(node.id, node).is_some() {
+      return Err(PlanError::DuplicateNode(node.id));
+    }
+    if node.kind == TRIGGER_WEBHOOK && trigger.replace(node.id).is_some() {
+      return Err(PlanError::MultipleTriggers);
+    }
+  }
+  let trigger = trigger.ok_or(PlanError::NoTrigger)?;
+
+  let mut edges_out = BTreeMap::<u64, Vec<u64>>::new();
+  let mut edges_in = BTreeMap::<u64, Vec<u64>>::new();
+  for link in &workflow.links {
+    for id in [link.from_node, link.to_node] {
+      if !nodes.contains_key(&id) {
+        return Err(PlanError::UnknownNode(id));
+      }
+    }
+    edges_out
+      .entry(link.from_node)
+      .or_default()
+      .push(link.to_node);
+    edges_in
+      .entry(link.to_node)
+      .or_default()
+      .push(link.from_node);
+  }
+
+  let started = reachable([trigger], &edges_out);
+  let needed = reachable(started, &edges_in);
+  Ok((nodes, needed))
+}
+
+fn check_supported(
+  workflow: &Workflow,
+  nodes: &BTreeMap<u64, &WorkflowNode>,
+  needed: &BTreeSet<u64>,
+) -> Result<(), PlanError> {
+  for id in needed {
+    if let Some(node) = nodes.get(id)
+      && node.kind != TRIGGER_WEBHOOK
+      && node.kind != AGENT_HARNESS
+      && node.kind != MODEL_API
+      && node.kind != TEXT_HANDLEBARS
+      && node.kind != DEBUG_LOG
+      && node.kind != TYPESCRIPT_SIMPLE
+      && node.kind != TYPESCRIPT
+      && node.kind != MERGE
+      && node.kind != LOOP
+      && node.kind != TEXT
+    {
+      return Err(PlanError::UnsupportedNode {
+        id: *id,
+        kind: node.kind.clone(),
+      });
+    }
+  }
+  for link in &workflow.links {
+    let Some(to) = nodes.get(&link.to_node) else {
+      return Err(PlanError::UnknownNode(link.to_node));
+    };
+    let supported = match to.kind.as_str() {
+      MERGE => true,
+      AGENT_HARNESS => {
+        [PROMPT_INPUT, TITLE_INPUT, SYSTEM_PROMPT_INPUT].contains(&link.to_input.as_str())
+      }
+      MODEL_API => [PROMPT_INPUT, SYSTEM_PROMPT_INPUT].contains(&link.to_input.as_str()),
+      TEXT_HANDLEBARS | DEBUG_LOG | TYPESCRIPT_SIMPLE | TYPESCRIPT | LOOP => {
+        link.to_input == VALUE_INPUT
+      }
+      _ => false,
+    };
+    if needed.contains(&link.to_node) && !supported {
+      return Err(PlanError::UnsupportedInput {
+        node: link.to_node,
+        input: link.to_input.clone(),
+      });
+    }
+  }
+  Ok(())
+}
+
+fn build(
+  needed: &BTreeSet<u64>,
+  nodes: &BTreeMap<u64, &WorkflowNode>,
+) -> Result<BTreeMap<u64, Node>, PlanError> {
+  let mut planned = BTreeMap::new();
+  for id in needed {
+    let Some(node) = nodes.get(id) else {
+      return Err(PlanError::UnknownNode(*id));
+    };
+    let kind = match node.kind.as_str() {
+      TRIGGER_WEBHOOK => Kind::Event,
+      TEXT_HANDLEBARS => Kind::Template(text(node, "text")?.unwrap_or_default()),
+      DEBUG_LOG => Kind::Log,
+      TYPESCRIPT_SIMPLE => Kind::TypeScript(text(node, "text")?.unwrap_or_default()),
+      TYPESCRIPT => Kind::Branching {
+        code: text(node, "text")?.unwrap_or_default(),
+        outputs: outputs(node)?,
+      },
+      MERGE => Kind::Merge,
+      LOOP => Kind::Loop {
+        iterations: number(node, ITERATIONS_FIELD, serde_json::Value::as_u64)?.ok_or(
+          PlanError::InvalidField {
+            node: node.id,
+            field: ITERATIONS_FIELD,
+          },
+        )?,
+      },
+      AGENT_HARNESS => Kind::AgentHarness {
+        prompt: agent_harness(node)?,
+        text: text(node, "prompt")?,
+      },
+      MODEL_API => Kind::ModelApi {
+        call: model_api_call(node)?,
+        text: text(node, "prompt")?,
+      },
+      TEXT => Kind::Text(text(node, "text")?.unwrap_or_default()),
+      kind => {
+        return Err(PlanError::UnsupportedNode {
+          id: *id,
+          kind: kind.to_owned(),
+        });
+      }
+    };
+    planned.insert(
+      *id,
+      Node {
+        kind,
+        links: Vec::new(),
+        inputs: BTreeSet::new(),
+        constants: BTreeMap::new(),
+      },
+    );
+  }
+  Ok(planned)
+}
+
+fn attach(
+  links: &[WorkflowLink],
+  needed: &BTreeSet<u64>,
+  planned: &mut BTreeMap<u64, Node>,
+) -> Result<(), PlanError> {
+  for link in links {
+    if !needed.contains(&link.to_node) {
+      continue;
+    }
+    let Some(from) = planned.get(&link.from_node) else {
+      return Err(PlanError::UnknownNode(link.from_node));
+    };
+    let known = match &from.kind {
+      Kind::Branching { outputs, .. } => outputs.contains(&link.from_output),
+      Kind::Loop { .. } => [LOOP_OUTPUT, LOOP_BREAK].contains(&link.from_output.as_str()),
+      _ => true,
+    };
+    let constant = match &from.kind {
+      Kind::Text(text) => Some(serde_json::Value::from(text.as_str())),
+      _ => None,
+    };
+    if !known {
+      return Err(PlanError::UnknownOutput {
+        node: link.from_node,
+        output: link.from_output.clone(),
+      });
+    }
+    let Some(to) = planned.get_mut(&link.to_node) else {
+      return Err(PlanError::UnknownNode(link.to_node));
+    };
+    let merge = matches!(to.kind, Kind::Merge);
+    if let Some(constant) = constant {
+      // A Merge passes on values as they arrive, and a constant never arrives
+      if merge {
+        return Err(PlanError::UnsupportedInput {
+          node: link.to_node,
+          input: link.to_input.clone(),
+        });
+      }
+      if to.inputs.contains(&link.to_input)
+        || to
+          .constants
+          .insert(link.to_input.clone(), constant)
+          .is_some()
+      {
+        return Err(PlanError::MultipleValues {
+          node: link.to_node,
+          input: link.to_input.clone(),
+        });
+      }
+      continue;
+    }
+    if (!to.inputs.insert(link.to_input.clone()) || to.constants.contains_key(&link.to_input))
+      && !merge
+    {
+      return Err(PlanError::MultipleValues {
+        node: link.to_node,
+        input: link.to_input.clone(),
+      });
+    }
+    let Some(from) = planned.get_mut(&link.from_node) else {
+      return Err(PlanError::UnknownNode(link.from_node));
+    };
+    from.links.push(Link {
+      output: link.from_output.clone(),
+      to: link.to_node,
+      input: link.to_input.clone(),
+    });
+  }
+  Ok(())
+}
+
+impl Plan {
+  /// The Agent Harness nodes of the plan, by node id.
+  pub fn prompts(&self) -> impl Iterator<Item = (u64, &AgentHarness)> {
+    self.nodes.iter().filter_map(|(id, node)| match &node.kind {
+      Kind::AgentHarness { prompt, .. } => Some((*id, prompt)),
+      _ => None,
+    })
+  }
+
+  /// The Model API nodes of the plan, by node id.
+  pub fn model_api_calls(&self) -> impl Iterator<Item = (u64, &ModelApiCall)> {
+    self.nodes.iter().filter_map(|(id, node)| match &node.kind {
+      Kind::ModelApi { call, .. } => Some((*id, call)),
+      _ => None,
+    })
+  }
+
+  /// Runs the workflow for `event` until no node is running, until a node fails, or until `cancel`
+  /// fires before the next node starts. TypeScript nodes share the workflow's `local` storage and
+  /// a session storage that ends with the run, and read `env`, which their shell commands also get. Each
+  /// TypeScript node may use `heap_limit` bytes of memory. Logs go through `host` as nodes finish. Nodes run one
+  /// at a time, in the order they become ready, so none is running once this returns. A node that
+  /// is already running is not interrupted.
+  pub async fn run<H: Host>(
+    self,
+    event: serde_json::Value,
+    env: Arc<serde_json::Map<String, serde_json::Value>>,
+    heap_limit: usize,
+    local: LocalStorage,
+    host: H,
+    cancel: CancellationToken,
+  ) -> Result<(), RunError> {
+    let shared = Arc::new(Shared {
+      event,
+      env,
+      heap_limit,
+      local,
+      session_storage: SessionStorage::default(),
+      host,
+    });
+    let nodes = &self.nodes;
+    let mut waiting = BTreeMap::<(u64, &str), VecDeque<serde_json::Value>>::new();
+    let mut calls = BTreeMap::<u64, u64>::new();
+    let mut ready = VecDeque::new();
+    let mut runs = 0;
+    for id in &self.seeds {
+      let Some(node) = nodes.get(id) else {
+        continue;
+      };
+      start(*id, node, BTreeMap::new(), &mut ready, &mut runs)?;
+    }
+    while let Some((id, mut inputs)) = ready.pop_front() {
+      if cancel.is_cancelled() {
+        return Err(RunError::Cancelled { node: id });
+      }
+      let Some(node) = nodes.get(&id) else {
+        continue;
+      };
+      let emitted = match node.kind.clone() {
+        Kind::Loop { iterations } => {
+          let count = calls
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or(RunError::TooManyRuns { node: id })?;
+          calls.insert(id, count);
+          let value = take_input(&mut inputs);
+          loop_step(iterations, count, value)
+        }
+        kind => run_node(id, kind, inputs, Arc::clone(&shared)).await.1?,
+      };
+      for link in &node.links {
+        let value = match &emitted {
+          Emitted::One(value) => Some(value),
+          Emitted::Branches(branches) => branches.get(&link.output),
+        };
+        let Some(value) = value else {
+          continue;
+        };
+        waiting
+          .entry((link.to, link.input.as_str()))
+          .or_default()
+          .push_back(value.clone());
+      }
+      for link in &node.links {
+        fire(link.to, nodes, &mut waiting, &mut ready, &mut runs)?;
+      }
+    }
+    Ok(())
+  }
+}
+
+fn fire<'a>(
+  to: u64,
+  nodes: &'a BTreeMap<u64, Node>,
+  waiting: &mut BTreeMap<(u64, &'a str), VecDeque<serde_json::Value>>,
+  ready: &mut VecDeque<(u64, BTreeMap<String, serde_json::Value>)>,
+  runs: &mut usize,
+) -> Result<(), RunError> {
+  let Some(node) = nodes.get(&to) else {
+    return Ok(());
+  };
+  while let Some(inputs) = next_inputs(node, to, waiting) {
+    start(to, node, inputs, ready, runs)?;
+  }
+  Ok(())
+}
+
+fn next_inputs<'a>(
+  node: &'a Node,
+  to: u64,
+  waiting: &mut BTreeMap<(u64, &'a str), VecDeque<serde_json::Value>>,
+) -> Option<BTreeMap<String, serde_json::Value>> {
+  if matches!(node.kind, Kind::Merge) {
+    for input in &node.inputs {
+      if let Some(value) = waiting
+        .get_mut(&(to, input.as_str()))
+        .and_then(VecDeque::pop_front)
+      {
+        return Some(BTreeMap::from([(input.clone(), value)]));
+      }
+    }
+    return None;
+  }
+  if node.inputs.iter().any(|input| {
+    waiting
+      .get(&(to, input.as_str()))
+      .is_none_or(VecDeque::is_empty)
+  }) {
+    return None;
+  }
+  let mut inputs = BTreeMap::new();
+  for input in &node.inputs {
+    let value = waiting
+      .get_mut(&(to, input.as_str()))
+      .and_then(VecDeque::pop_front)?;
+    inputs.insert(input.clone(), value);
+  }
+  Some(inputs)
+}
+
+fn start(
+  id: u64,
+  node: &Node,
+  mut inputs: BTreeMap<String, serde_json::Value>,
+  ready: &mut VecDeque<(u64, BTreeMap<String, serde_json::Value>)>,
+  runs: &mut usize,
+) -> Result<(), RunError> {
+  let next = runs
+    .checked_add(1)
+    .ok_or(RunError::TooManyRuns { node: id })?;
+  if next > MAX_NODE_RUNS {
+    return Err(RunError::TooManyRuns { node: id });
+  }
+  *runs = next;
+  for (input, value) in &node.constants {
+    inputs.insert(input.clone(), value.clone());
+  }
+  ready.push_back((id, inputs));
+  Ok(())
+}
+
+async fn run_node<H: Host>(
+  id: u64,
+  kind: Kind,
+  mut inputs: BTreeMap<String, serde_json::Value>,
+  shared: Arc<Shared<H>>,
+) -> (u64, Result<Emitted, RunError>) {
+  let result = match kind {
+    Kind::Event => Ok(Emitted::One(shared.event.clone())),
+    Kind::Merge => Ok(Emitted::One(
+      inputs
+        .into_values()
+        .next()
+        .unwrap_or(serde_json::Value::Null),
+    )),
+    // Loop nodes are stepped in `Plan::run` so their count survives between calls
+    Kind::Loop { .. } => Ok(Emitted::Branches(serde_json::Map::new())),
+    Kind::Text(text) => Ok(Emitted::One(text.into())),
+    Kind::Template(text) => {
+      let input = match take_input(&mut inputs) {
+        serde_json::Value::String(text) => serde_json::json!({ VALUE_INPUT: text }),
+        input => input,
+      };
+      render(id, &text, &input).map(|text| Emitted::One(text.into()))
+    }
+    Kind::Log => {
+      let input = take_input(&mut inputs);
+      shared
+        .host
+        .log(Log {
+          node: id,
+          level: LogLevel::Info,
+          value: input.clone(),
+        })
+        .await;
+      Ok(Emitted::One(input))
+    }
+    Kind::TypeScript(code) => {
+      let input = take_input(&mut inputs);
+      typescript(id, &code, &input, &shared)
+        .await
+        .map(|value| match value {
+          Some(value) => Emitted::One(value),
+          None => Emitted::Branches(serde_json::Map::new()),
+        })
+    }
+    Kind::Branching { code, outputs } => {
+      let input = take_input(&mut inputs);
+      branch(id, typescript(id, &code, &input, &shared).await, &outputs)
+    }
+    Kind::AgentHarness { mut prompt, text } => {
+      let text = match inputs.remove(PROMPT_INPUT) {
+        Some(value) => as_text(&value),
+        None => text.unwrap_or_else(|| shared.event.to_string()),
+      };
+      if let Some(value) = inputs.remove(TITLE_INPUT) {
+        prompt.title = Some(as_text(&value));
+      }
+      if let Some(value) = inputs.remove(SYSTEM_PROMPT_INPUT) {
+        prompt.system_prompt = Some(as_text(&value));
+      }
+      let result = shared.host.run_prompt(id, prompt, text).await;
+      match result {
+        Ok(response) => Ok(Emitted::One(response.into())),
+        Err(reason) => Err(RunError::Prompt { node: id, reason }),
+      }
+    }
+    Kind::ModelApi { mut call, text } => {
+      let text = match inputs.remove(PROMPT_INPUT) {
+        Some(value) => as_text(&value),
+        None => text.unwrap_or_else(|| shared.event.to_string()),
+      };
+      if let Some(value) = inputs.remove(SYSTEM_PROMPT_INPUT) {
+        call.system_prompt = Some(as_text(&value));
+      }
+      let result = shared.host.call_model_api(id, call, text).await;
+      match result {
+        Ok(response) => Ok(Emitted::One(response.into())),
+        Err(reason) => Err(RunError::Prompt { node: id, reason }),
+      }
+    }
+  };
+  (id, result)
+}
+
+/// What a Loop emits on its `count`th call: the value on `output` until it has counted
+/// `iterations` of them, then on `break` once, and nothing after that.
+fn loop_step(
+  iterations: u64,
+  count: u64,
+  value: serde_json::Value,
+) -> Emitted {
+  let mut branches = serde_json::Map::new();
+  if count <= iterations {
+    branches.insert(LOOP_OUTPUT.to_owned(), value);
+  } else if Some(count) == iterations.checked_add(1) {
+    branches.insert(LOOP_BREAK.to_owned(), value);
+  }
+  Emitted::Branches(branches)
+}
+
+fn take_input(inputs: &mut BTreeMap<String, serde_json::Value>) -> serde_json::Value {
+  inputs
+    .remove(VALUE_INPUT)
+    .unwrap_or(serde_json::Value::Null)
+}
+
+fn branch(
+  node: u64,
+  value: Result<Option<serde_json::Value>, RunError>,
+  outputs: &BTreeSet<String>,
+) -> Result<Emitted, RunError> {
+  match value? {
+    None | Some(serde_json::Value::Null) => Ok(Emitted::Branches(serde_json::Map::new())),
+    Some(serde_json::Value::Object(branches)) => {
+      match branches.keys().find(|output| !outputs.contains(*output)) {
+        Some(output) => Err(RunError::UnknownBranch {
+          node,
+          output: output.clone(),
+        }),
+        None => Ok(Emitted::Branches(branches)),
+      }
+    }
+    Some(_) => Err(RunError::BranchNotObject { node }),
+  }
+}
+
+/// `value` as is when it is text, and otherwise as JSON.
+fn as_text(value: &serde_json::Value) -> String {
+  match value {
+    serde_json::Value::String(text) => text.clone(),
+    value => value.to_string(),
+  }
+}
+
+/// Sends a TypeScript node's console output to the run's log.
+#[derive(Clone)]
+struct Console<H> {
+  node: u64,
+  host: H,
+  lines: Arc<Mutex<Vec<Log>>>,
+  env: Arc<serde_json::Map<String, serde_json::Value>>,
+  local: LocalStorage,
+  session_storage: SessionStorage,
+}
+
+impl<H> Console<H> {
+  fn log(
+    &self,
+    level: LogLevel,
+    message: &str,
+  ) {
+    self.lines.lock().push(Log {
+      node: self.node,
+      level,
+      value: message.into(),
+    });
+  }
+}
+
+impl<H: Host> QuickjsBindings for Console<H> {
+  type Error = RepositoryError;
+
+  fn console_log(
+    &self,
+    message: &str,
+  ) {
+    self.log(LogLevel::Info, message);
+  }
+
+  fn console_error(
+    &self,
+    message: &str,
+  ) {
+    self.log(LogLevel::Error, message);
+  }
+
+  async fn storage_workflow_get_item(
+    &self,
+    key: String,
+  ) -> Result<Option<String>, RepositoryError> {
+    repository::get_workflow_storage_item(&self.local.db, &self.local.workflow_id, &key).await
+  }
+
+  async fn storage_workflow_set_item(
+    &self,
+    key: String,
+    value: String,
+  ) -> Result<(), RepositoryError> {
+    repository::set_workflow_storage_item(&self.local.db, &self.local.workflow_id, &key, &value)
+      .await
+  }
+
+  async fn storage_workflow_remove_item(
+    &self,
+    key: String,
+  ) -> Result<(), RepositoryError> {
+    repository::remove_workflow_storage_item(&self.local.db, &self.local.workflow_id, &key).await
+  }
+
+  async fn storage_workflow_clear(&self) -> Result<(), RepositoryError> {
+    repository::clear_workflow_storage(&self.local.db, &self.local.workflow_id).await
+  }
+
+  fn storage_session_get_item(
+    &self,
+    key: String,
+  ) -> impl Future<Output = Result<Option<String>, RepositoryError>> + Send {
+    ready(Ok(self.session_storage.get_item(&key)))
+  }
+
+  fn storage_session_set_item(
+    &self,
+    key: String,
+    value: String,
+  ) -> impl Future<Output = Result<(), RepositoryError>> + Send {
+    self.session_storage.set_item(key, value);
+    ready(Ok(()))
+  }
+
+  fn storage_session_remove_item(
+    &self,
+    key: String,
+  ) -> impl Future<Output = Result<(), RepositoryError>> + Send {
+    self.session_storage.remove_item(&key);
+    ready(Ok(()))
+  }
+
+  fn storage_session_clear(&self) -> impl Future<Output = Result<(), RepositoryError>> + Send {
+    self.session_storage.clear();
+    ready(Ok(()))
+  }
+
+  fn workflow_env_get(
+    &self,
+    key: &str,
+  ) -> Option<String> {
+    self.env.get(key).map(as_text)
+  }
+
+  fn shell_command(
+    &self,
+    program: &str,
+  ) -> tokio::process::Command {
+    let mut command = self.host.shell_command(program);
+    for (name, value) in self.env.iter() {
+      command.env(name, as_text(value));
+    }
+    command
+  }
+}
+
+/// `None` when the script called `node.skip()`.
+async fn typescript<H: Host>(
+  node: u64,
+  code: &str,
+  input: &serde_json::Value,
+  shared: &Shared<H>,
+) -> Result<Option<serde_json::Value>, RunError> {
+  let console = Console {
+    node,
+    host: shared.host.clone(),
+    lines: Arc::default(),
+    env: Arc::clone(&shared.env),
+    local: shared.local.clone(),
+    session_storage: shared.session_storage.clone(),
+  };
+  let name = format!("node-{node}.ts");
+  let value = quickjs::execute(
+    code,
+    &name,
+    &console,
+    input,
+    Some(TYPESCRIPT_TIMEOUT),
+    shared.heap_limit,
+  )
+  .await;
+  let lines = std::mem::take(&mut *console.lines.lock());
+  for line in lines {
+    shared.host.log(line).await;
+  }
+  match value {
+    Ok(value) => Ok(Some(value)),
+    Err(QuickJsError::Skipped) => Ok(None),
+    Err(source) => Err(RunError::TypeScript { node, source }),
+  }
+}
+
+/// `from` and every node reached from it through `edges`.
+fn reachable(
+  from: impl IntoIterator<Item = u64>,
+  edges: &BTreeMap<u64, Vec<u64>>,
+) -> BTreeSet<u64> {
+  let mut reached = BTreeSet::new();
+  let mut queue: Vec<u64> = from.into_iter().collect();
+  while let Some(id) = queue.pop() {
+    if reached.insert(id) {
+      queue.extend(edges.get(&id).into_iter().flatten());
+    }
+  }
+  reached
+}
+
+fn agent_harness(node: &WorkflowNode) -> Result<AgentHarness, PlanError> {
+  Ok(AgentHarness {
+    title: text(node, "title")?,
+    harness: text(node, "harness")?.ok_or(PlanError::MissingHarness(node.id))?,
+    model: text(node, "model")?,
+    thinking_level: text(node, "thinking_level")?,
+    system_prompt: text(node, "system_prompt")?,
+    replace_system_prompt: flag(node, "replace_system_prompt")?,
+    skills: skills(node)?,
+  })
+}
+
+fn model_api_call(node: &WorkflowNode) -> Result<ModelApiCall, PlanError> {
+  Ok(ModelApiCall {
+    api: text(node, "api")?.ok_or(PlanError::MissingModelApi(node.id))?,
+    model: text(node, "model")?,
+    thinking_level: text(node, "thinking_level")?,
+    max_output_tokens: number(node, "max_output_tokens", serde_json::Value::as_u64)?,
+    temperature: number(node, "temperature", serde_json::Value::as_f64)?,
+    system_prompt: text(node, "system_prompt")?,
+  })
+}
+
+fn number<T>(
+  node: &WorkflowNode,
+  field: &'static str,
+  convert: impl Fn(&serde_json::Value) -> Option<T>,
+) -> Result<Option<T>, PlanError> {
+  match node.fields.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(None),
+    Some(value) => convert(value).map(Some).ok_or(PlanError::InvalidField {
+      node: node.id,
+      field,
+    }),
+  }
+}
+
+fn outputs(node: &WorkflowNode) -> Result<BTreeSet<String>, PlanError> {
+  let Some(serde_json::Value::Array(names)) = node.fields.get(OUTPUTS_FIELD) else {
+    return Err(PlanError::InvalidOutputs(node.id));
+  };
+  let mut outputs = BTreeSet::new();
+  for name in names {
+    let serde_json::Value::String(name) = name else {
+      return Err(PlanError::InvalidOutputs(node.id));
+    };
+    outputs.insert(name.clone());
+  }
+  Ok(outputs)
+}
+
+fn render(
+  node: u64,
+  template: &str,
+  context: &serde_json::Value,
+) -> Result<String, RunError> {
+  let mut handlebars = handlebars::Handlebars::new();
+  handlebars.register_escape_fn(handlebars::no_escape);
+  handlebars
+    .render_template(template, context)
+    .map_err(|source| RunError::Template { node, source })
+}
+
+fn flag(
+  node: &WorkflowNode,
+  field: &'static str,
+) -> Result<bool, PlanError> {
+  match node.fields.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(false),
+    Some(serde_json::Value::Bool(value)) => Ok(*value),
+    Some(_) => Err(PlanError::InvalidField {
+      node: node.id,
+      field,
+    }),
+  }
+}
+
+fn skills(node: &WorkflowNode) -> Result<Vec<String>, PlanError> {
+  let mut skills = Vec::new();
+  match node.fields.get("skills") {
+    None | Some(serde_json::Value::Null) => {}
+    Some(serde_json::Value::Array(values)) => {
+      for value in values {
+        let serde_json::Value::String(id) = value else {
+          return Err(PlanError::InvalidField {
+            node: node.id,
+            field: "skills",
+          });
+        };
+        skills.push(id.clone());
+      }
+    }
+    Some(_) => {
+      return Err(PlanError::InvalidField {
+        node: node.id,
+        field: "skills",
+      });
+    }
+  }
+  Ok(skills)
+}
+
+fn text(
+  node: &WorkflowNode,
+  field: &'static str,
+) -> Result<Option<String>, PlanError> {
+  match node.fields.get(field) {
+    None | Some(serde_json::Value::Null) => Ok(None),
+    Some(serde_json::Value::String(value)) if value.is_empty() => Ok(None),
+    Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+    Some(_) => Err(PlanError::InvalidField {
+      node: node.id,
+      field,
+    }),
+  }
+}

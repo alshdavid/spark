@@ -1,0 +1,157 @@
+// Globals available to TypeScript workflow nodes, on top of the ECMAScript standard library.
+// No other DOM or Node.js globals exist: `fetch` and `$` are the only ones, and there is no timer, filesystem or module loader.
+
+interface Console {
+  /** Formats the arguments (objects as indented JSON) and writes them to the run's log. */
+  log(...data: unknown[]): void;
+  /** Same as `log`. */
+  info(...data: unknown[]): void;
+  /** Formats the arguments and writes them to the run's log as an error. */
+  error(...data: unknown[]): void;
+  /** Same as `error`. */
+  warn(...data: unknown[]): void;
+}
+
+/** Items are kept as text; the typed methods convert them. A missing item reads as `null`. */
+interface SparkStore {
+  getString(key: string): Promise<string | null>;
+  /** Rejects with a `TypeError` when the item is not an integer. */
+  getInt(key: string): Promise<number | null>;
+  /** Rejects with a `TypeError` when the item is not a finite number. */
+  getFloat(key: string): Promise<number | null>;
+  /** Rejects with a `SyntaxError` when the item is not JSON. */
+  getJSON<T = unknown>(key: string): Promise<T | null>;
+  /** Rejects with a `TypeError`, without writing, when `value` is not a string. */
+  setString(key: string, value: string): Promise<void>;
+  /** Rejects with a `TypeError`, without writing, when `value` is not an integer. */
+  setInt(key: string, value: number): Promise<void>;
+  /** Rejects with a `TypeError`, without writing, when `value` is not a finite number. */
+  setFloat(key: string, value: number): Promise<void>;
+  /** Rejects with a `TypeError`, without writing, when `JSON.stringify(value)` is `undefined`. */
+  setJSON(key: string, value: unknown): Promise<void>;
+  removeItem(key: string): Promise<void>;
+  clear(): Promise<void>;
+}
+
+interface SparkEnv{
+  getString(key: string): Promise<string | null>;
+  /** Rejects with a `TypeError` when the item is not an integer. */
+  getInt(key: string): Promise<number | null>;
+  /** Rejects with a `TypeError` when the item is not a finite number. */
+  getFloat(key: string): Promise<number | null>;
+  /** Rejects with a `SyntaxError` when the item is not JSON. */
+  getJSON<T = unknown>(key: string): Promise<T | null>;
+}
+
+interface SparkNode {
+  /** Ends the node without output, so nothing after it runs. Takes effect even if the throw is caught. */
+  skip(): never;
+}
+
+interface SparkSession {
+  /** Kept for the duration of one workflow run. */
+  storage: SparkStore;
+}
+
+interface SparkWorkflow {
+  /** Kept across every run of the workflow. */
+  storage: SparkStore;
+  /** Read-only `workflows.env` from `config.yml`, shared by every workflow. Non-string values read as JSON text. */
+  env: SparkEnv;
+}
+
+type HeadersInit = Headers | Record<string, string> | [string, string][];
+
+/** Header names are case-insensitive; repeated headers read as one value joined by `, `. */
+declare class Headers {
+  constructor(init?: HeadersInit);
+  get(name: string): string | null;
+  has(name: string): boolean;
+  set(name: string, value: string): void;
+  append(name: string, value: string): void;
+  delete(name: string): void;
+  forEach(callback: (value: string, name: string, headers: Headers) => void): void;
+  entries(): IterableIterator<[string, string]>;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<string>;
+  [Symbol.iterator](): IterableIterator<[string, string]>;
+}
+
+interface RequestInit {
+  /** Defaults to `GET`. */
+  method?: string;
+  headers?: HeadersInit;
+  /** The whole body, sent at once. */
+  body?: string | ArrayBuffer | Uint8Array | null;
+  /** Defaults to `follow`. */
+  redirect?: "follow" | "error" | "manual";
+}
+
+/** The body is read whole; each body method may be called once. */
+interface Response {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly statusText: string;
+  readonly url: string;
+  readonly redirected: boolean;
+  readonly headers: Headers;
+  readonly bodyUsed: boolean;
+  text(): Promise<string>;
+  /** Rejects with a `SyntaxError` when the body is not JSON. */
+  json<T = unknown>(): Promise<T>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+/** Rejects with a `TypeError` on a network failure; an HTTP error status still resolves. */
+declare function fetch(url: string, init?: RequestInit): Promise<Response>;
+
+type ShellArg = string | number | (string | number)[];
+
+interface ShellOptions {
+  /** Relative to the run's workspace, where commands run by default. */
+  cwd?: string;
+  /**
+   * Added to the command's environment: `PATH`, `HOME`, a temp directory in the workspace, and
+   * `workflows.env` from `config.yml`. The server's own environment is not inherited.
+   */
+  env?: Record<string, string>;
+  /** Written to stdin, then stdin is closed. Without it, stdin is empty. */
+  input?: string;
+  /** Resolve on a non-zero exit instead of rejecting. */
+  nothrow?: boolean;
+}
+
+/** stdout and stderr are read whole, up to 64 MiB each. */
+interface ShellOutput {
+  /** `null` when the process was killed by a signal. */
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  /** Throws a `SyntaxError` when stdout is not JSON. */
+  json<T = unknown>(): T;
+  /** stdout split on newlines, without the trailing empty line. */
+  lines(): string[];
+}
+
+/** What `$` rejects with when a command does not exit with 0, unless `nothrow` is set. */
+declare class ShellError extends Error {
+  readonly output: ShellOutput;
+}
+
+interface Shell {
+  /**
+   * Runs the program directly, without a shell, so pipes, globs and redirects do not work.
+   * Literal text is split on whitespace and quotes in it are not special. An interpolated value
+   * joins the text it touches into one argument, and an array becomes one argument per item, so
+   * values never need quoting. Rejects with a `TypeError` when the program cannot be started.
+   */
+  (strings: TemplateStringsArray, ...values: ShellArg[]): Promise<ShellOutput>;
+  /** A `$` with these options merged into its own. */
+  (options: ShellOptions): Shell;
+}
+
+declare var $: Shell;
+declare var console: Console;
+declare var node: SparkNode;
+declare var session: SparkSession;
+declare var workflow: SparkWorkflow;

@@ -1,0 +1,120 @@
+@import "./components/app-layout.scss";
+@import "./components/item-list.scss";
+@import "./components/markdown.scss";
+@import "./components/metadata-fields.scss";
+@import "./components/run-steps.scss";
+@import "./components/run-timeline.scss";
+@import "./components/status-badge.scss";
+@import "./components/task-list.scss";
+@import "./pages/dashboard.page.scss";
+@import "./pages/new-task.page.scss";
+@import "./pages/run.page.scss";
+@import "./pages/settings.page.scss";
+@import "./pages/skill-form.page.scss";
+@import "./pages/system-prompt-form.page.scss";
+@import "./pages/system-prompt.page.scss";
+@import "./pages/workflow-form.page.scss";
+
+:root {
+  --bg: #ffffff;
+  --bg-deep: #f2f2f4;
+  --surface: #f7f7f8;
+  --border: #e3e3e6;
+  --hover: #ececef;
+  --selected: #e4e9f7;
+  --text: #1c1c1f;
+  --muted: #6e6e76;
+  --accent: #3a5bd9;
+  --danger: #c93636;
+  --status-running: #2f7fd8;
+  --status-completed: #2e9e5b;
+  --status-failed: #c93636;
+  --status-in-progress: #c99a06;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #18181b;
+    --bg-deep: #121214;
+    --surface: #1f1f23;
+    --border: #2e2e33;
+    --hover: #29292e;
+    --selected: #283252;
+    --text: #ececef;
+    --muted: #9a9aa3;
+    --accent: #6f8cf0;
+    --danger: #e06363;
+    --status-running: #5aa2f0;
+    --status-completed: #4cc27f;
+    --status-failed: #e06363;
+    --status-in-progress: #e2b203;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+input,
+select,
+textarea {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  font-weight: 400;
+}
+
+textarea {
+  resize: vertical;
+}
+
+.button {
+  display: inline-flex;
+  justify-content: center;
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: inherit;
+  font: inherit;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    background: var(--hover);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  &.primary {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #ffffff;
+
+    &:hover:not(:disabled) {
+      background: var(--accent);
+      filter: brightness(1.1);
+    }
+  }
+
+  &.danger {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+}
