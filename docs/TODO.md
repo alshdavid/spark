@@ -16,7 +16,3 @@
 
 - Workflow, "trigger" runs draft workflow
 - Workflow, navigating away prompts when there are unsaved changes
-
-## Tidy
-
-- remove adapters

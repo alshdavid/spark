@@ -1,8 +1,6 @@
 pub mod gitea;
-pub mod github;
 pub mod harness_event;
 pub mod harnesses;
-pub mod mentions;
 pub mod model_api;
 pub mod process;
 pub mod prompt_stream;
