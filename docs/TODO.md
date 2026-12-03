@@ -19,5 +19,4 @@
 
 ## Tidy
 
-- remove recipes
 - remove adapters

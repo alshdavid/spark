@@ -1,5 +1,4 @@
 mod prompt_runs;
-mod recipes;
 #[cfg(test)]
 mod test;
 mod workflow_runs;
@@ -15,14 +14,6 @@ pub use prompt_runs::delete_prompt_run;
 pub use prompt_runs::get_prompt_run_events;
 pub use prompt_runs::insert_prompt_run;
 pub use prompt_runs::list_prompt_runs;
-pub use recipes::Recipe;
-pub use recipes::RecipeSkill;
-pub use recipes::RecipeSystemPrompt;
-pub use recipes::delete_recipe;
-pub use recipes::get_recipe;
-pub use recipes::insert_recipe;
-pub use recipes::list_recipes;
-pub use recipes::update_recipe;
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
 pub use workflow_runs::LogLevel;
@@ -75,22 +66,6 @@ pub enum RepositoryError {
   /// A stored prompt run's metadata is not a JSON object of strings.
   #[error("unable to decode prompt run metadata")]
   DecodeMetadata(#[source] serde_json::Error),
-  /// A recipe's system prompt or skills could not be encoded as JSON.
-  #[error("unable to encode recipe")]
-  EncodeRecipe(#[source] serde_json::Error),
-  /// A stored recipe's system prompt or skills are not valid JSON for this version.
-  #[error("unable to decode recipe")]
-  DecodeRecipe(#[source] serde_json::Error),
-  #[error("unable to save recipe")]
-  InsertRecipe(#[source] sqlx::Error),
-  #[error("unable to list recipes")]
-  ListRecipes(#[source] sqlx::Error),
-  #[error("unable to read recipe")]
-  GetRecipe(#[source] sqlx::Error),
-  #[error("unable to update recipe")]
-  UpdateRecipe(#[source] sqlx::Error),
-  #[error("unable to delete recipe")]
-  DeleteRecipe(#[source] sqlx::Error),
   /// A workflow's nodes or links could not be encoded as JSON.
   #[error("unable to encode workflow")]
   EncodeWorkflow(#[source] serde_json::Error),
@@ -148,7 +123,6 @@ pub async fn open(path: &Path) -> Result<SqlitePool, RepositoryError> {
 /// Creates or upgrades every table the repository owns.
 pub async fn migrate_all(pool: &SqlitePool) -> Result<(), RepositoryError> {
   prompt_runs::migrate(pool).await?;
-  recipes::migrate(pool).await?;
   workflow_webhooks::migrate(pool).await?;
   workflow_runs::migrate(pool).await?;
   workflow_storage::migrate(pool).await

@@ -92,32 +92,6 @@ export type NewPrompt = {
   concurrency_key?: string;
 };
 
-export type RecipeSkill =
-  { id: string } | { name: string; files: Record<string, string> };
-
-export type NewRecipe = {
-  name: string;
-  harness: string;
-  prompt: string;
-  model?: string;
-  thinking_level?: string;
-  system_prompt?: { content: string } | { id: string };
-  system_prompt_try_replace: boolean;
-  skills?: RecipeSkill[];
-};
-
-export type Recipe = {
-  id: string;
-  name: string;
-  harness: string;
-  prompt: string;
-  model: string | null;
-  thinking_level: string | null;
-  system_prompt: { content: string } | { id: string } | null;
-  system_prompt_try_replace: boolean;
-  skills: RecipeSkill[];
-};
-
 /** A node of a workflow. Any `type` and `fields` are saved; running the workflow checks them. */
 export type WorkflowNode = {
   type: string;
@@ -295,40 +269,6 @@ export async function createPrompt(prompt: NewPrompt): Promise<string> {
   const res = await send("POST", "/api/prompts", prompt);
   const json: { id: string } = await res.json();
   return json.id;
-}
-
-/** Saved recipes, ordered by name. */
-export async function listRecipes(): Promise<Recipe[]> {
-  const res = await send("GET", "/api/recipes");
-  const json: { recipes: Recipe[] } = await res.json();
-  return json.recipes;
-}
-
-export async function createRecipe(recipe: NewRecipe): Promise<void> {
-  await send("POST", "/api/recipes", recipe);
-}
-
-export async function getRecipe(id: string): Promise<Recipe> {
-  const res = await send("GET", `/api/recipes/${id}`);
-  return res.json();
-}
-
-/** Starts a run of recipe `id`, with `run.prompt` in place of its own when given, and returns the run's id. */
-export async function runRecipe(
-  id: string,
-  run: Pick<NewPrompt, "metadata" | "concurrency_key"> & { prompt?: string },
-): Promise<string> {
-  const res = await send("POST", `/api/recipes/${id}/run`, run);
-  const json: { id: string } = await res.json();
-  return json.id;
-}
-
-/** Replaces every field of recipe `id`. */
-export async function updateRecipe(
-  id: string,
-  recipe: NewRecipe,
-): Promise<void> {
-  await send("PATCH", `/api/recipes/${id}`, recipe);
 }
 
 export async function cancelPrompt(id: string): Promise<void> {

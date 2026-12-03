@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -7,9 +6,6 @@ use sqlx::SqlitePool;
 use super::LogLevel;
 use super::NewPromptRun;
 use super::PromptRunSummary;
-use super::Recipe;
-use super::RecipeSkill;
-use super::RecipeSystemPrompt;
 use super::WorkflowRun;
 use super::WorkflowRunGraph;
 use super::WorkflowRunLog;
@@ -17,27 +13,22 @@ use super::WorkflowRunStatus;
 use super::append_workflow_run_log;
 use super::clear_workflow_storage;
 use super::delete_prompt_run;
-use super::delete_recipe;
 use super::delete_workflow_data;
 use super::fail_interrupted_workflow_runs;
 use super::finish_workflow_run;
 use super::get_or_create_webhook_token;
 use super::get_prompt_run_events;
-use super::get_recipe;
 use super::get_workflow_id_by_webhook_token;
 use super::get_workflow_run;
 use super::get_workflow_storage_item;
 use super::insert_prompt_run;
-use super::insert_recipe;
 use super::insert_workflow_run;
 use super::list_prompt_runs;
-use super::list_recipes;
 use super::list_workflow_runs;
 use super::migrate_all;
 use super::open;
 use super::remove_workflow_storage_item;
 use super::set_workflow_storage_item;
-use super::update_recipe;
 use crate::platform::harness_event::HarnessEvent;
 use crate::platform::harness_event::RecordedEvent;
 use crate::platform::harness_event::RunStatus;
@@ -229,120 +220,6 @@ async fn returns_the_events_of_a_saved_run() {
       .unwrap()
       .is_none()
   );
-  db.remove().await;
-}
-
-fn files(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
-  entries
-    .iter()
-    .map(|(path, content)| ((*path).to_owned(), (*content).to_owned()))
-    .collect()
-}
-
-fn recipe(
-  id: &str,
-  name: &str,
-) -> Recipe {
-  Recipe {
-    id: id.to_owned(),
-    name: name.to_owned(),
-    prompt: "triage the issues".to_owned(),
-    harness: "claude".to_owned(),
-    model: Some("opus".to_owned()),
-    thinking_level: Some("high".to_owned()),
-    system_prompt: Some(RecipeSystemPrompt::Saved {
-      id: "prompt-1".to_owned(),
-    }),
-    system_prompt_try_replace: true,
-    skills: vec![
-      RecipeSkill::Saved {
-        id: "skill-1".to_owned(),
-      },
-      RecipeSkill::Inline {
-        name: "lint".to_owned(),
-        files: files(&[("SKILL.md", "lint it")]),
-      },
-    ],
-  }
-}
-
-#[tokio::test]
-async fn lists_saved_recipes_by_name_with_their_references() {
-  let db = TempDb::open().await;
-  insert_recipe(&db.pool, &recipe("a", "triage"))
-    .await
-    .unwrap();
-  insert_recipe(&db.pool, &recipe("b", "release"))
-    .await
-    .unwrap();
-
-  assert_eq!(
-    list_recipes(&db.pool).await.unwrap(),
-    [recipe("b", "release"), recipe("a", "triage")]
-  );
-  assert_eq!(
-    get_recipe(&db.pool, "a").await.unwrap(),
-    Some(recipe("a", "triage"))
-  );
-  assert_eq!(get_recipe(&db.pool, "missing").await.unwrap(), None);
-  db.remove().await;
-}
-
-#[tokio::test]
-async fn saving_a_recipe_twice_fails() {
-  let db = TempDb::open().await;
-  insert_recipe(&db.pool, &recipe("a", "triage"))
-    .await
-    .unwrap();
-
-  assert!(
-    insert_recipe(&db.pool, &recipe("a", "triage"))
-      .await
-      .is_err()
-  );
-  db.remove().await;
-}
-
-#[tokio::test]
-async fn updating_a_recipe_replaces_every_field() {
-  let db = TempDb::open().await;
-  insert_recipe(&db.pool, &recipe("a", "triage"))
-    .await
-    .unwrap();
-  let updated = Recipe {
-    id: "a".to_owned(),
-    name: "summary".to_owned(),
-    prompt: "summarise".to_owned(),
-    harness: "pi".to_owned(),
-    model: None,
-    thinking_level: None,
-    system_prompt: Some(RecipeSystemPrompt::Inline {
-      content: "be brief".to_owned(),
-    }),
-    system_prompt_try_replace: false,
-    skills: vec![],
-  };
-
-  assert!(update_recipe(&db.pool, &updated).await.unwrap());
-  assert_eq!(get_recipe(&db.pool, "a").await.unwrap(), Some(updated));
-  assert!(
-    !update_recipe(&db.pool, &recipe("missing", "x"))
-      .await
-      .unwrap()
-  );
-  db.remove().await;
-}
-
-#[tokio::test]
-async fn deleting_a_recipe_removes_it_once() {
-  let db = TempDb::open().await;
-  insert_recipe(&db.pool, &recipe("a", "triage"))
-    .await
-    .unwrap();
-
-  assert!(delete_recipe(&db.pool, "a").await.unwrap());
-  assert!(!delete_recipe(&db.pool, "a").await.unwrap());
-  assert_eq!(list_recipes(&db.pool).await.unwrap(), []);
   db.remove().await;
 }
 

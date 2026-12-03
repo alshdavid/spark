@@ -105,12 +105,6 @@ pub async fn main(args: &ServeCommand) -> anyhow::Result<()> {
   app.get("/api/skills/:id", handlers::api_skills_id_get);
   app.patch("/api/skills/:id", handlers::api_skills_id_patch);
   app.delete("/api/skills/:id", handlers::api_skills_id_delete);
-  app.post("/api/recipes", handlers::api_recipes_post);
-  app.get("/api/recipes", handlers::api_recipes_get);
-  app.get("/api/recipes/:id", handlers::api_recipes_id_get);
-  app.patch("/api/recipes/:id", handlers::api_recipes_id_patch);
-  app.delete("/api/recipes/:id", handlers::api_recipes_id_delete);
-  app.post("/api/recipes/:id/run", handlers::api_recipes_id_run_post);
   app.post("/api/workflows", handlers::api_workflows_post);
   app.get("/api/workflows", handlers::api_workflows_get);
   app.get("/api/workflows/:id", handlers::api_workflows_id_get);

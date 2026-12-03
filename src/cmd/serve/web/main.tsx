@@ -1,7 +1,4 @@
 import { PreactRouter } from "@alshdavid/rx";
-import { RecipeNewPage, RecipePage } from "./pages/recipe-form.page.tsx";
-import { RecipeRunPage } from "./pages/recipe-run.page.tsx";
-import { RecipesPage } from "./pages/recipes.page.tsx";
 import { DashboardPage } from "./pages/dashboard.page.tsx";
 import { NewTaskPage } from "./pages/new-task.page.tsx";
 import { RunPage } from "./pages/run.page.tsx";
@@ -33,10 +30,6 @@ router.path("/system-prompts/:id", ({ mount }) => mount(SystemPromptPage));
 router.path("/system-prompts/:id/edit", ({ mount }) =>
   mount(SystemPromptEditPage),
 );
-router.path("/recipes", ({ mount }) => mount(RecipesPage));
-router.path("/recipes/new", ({ mount }) => mount(RecipeNewPage));
-router.path("/recipes/:id", ({ mount }) => mount(RecipePage));
-router.path("/recipes/:id/run", ({ mount }) => mount(RecipeRunPage));
 router.path("/workflows", ({ mount }) => mount(WorkflowsPage));
 router.path("/workflows/new", ({ mount }) => mount(WorkflowNewPage));
 router.path("/workflows/:id", ({ mount }) => mount(WorkflowPage));
