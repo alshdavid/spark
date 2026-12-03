@@ -1,6 +1,6 @@
 #!/bin/sh
 
-SPARK_HOME="$(cd "$(dirname "$0")/.." && pwd)/target/spark_home"
+SPARK_HOME="$(cd "$(dirname "$0")/.." && pwd)/temp/spark_home"
 mkdir -p "$SPARK_HOME"
 
 CARGO_BUILD_WARNINGS=allow SPARK_HOME="$SPARK_HOME" exec cargo run -p spark_cli --quiet -- "$@"
